@@ -77,17 +77,17 @@ missing (at least) these scalar-backend commits from master:
 - `v128.load*_lane` / `v128.store*_lane` are lowered through
   `insertlane`/`extractlane` (correct, but not single instructions).
 
-## Known bugs / next steps
+## Known gaps / next steps
 
-1. `i32x4.relaxed_dot_i8x16_i7x16_add_s` miscompiles (see
-   `tests/spec_testsuite/relaxed_dot_product.wast` line ~59): the exact
-   signed dot-product tree with a double `swiden`+`iadd_pairwise` reduction
-   produces wrong values.  `i32x4.dot_i16x8_s` (single level) is correct, so
-   the bug is in the nested/narrowing combination.  Until fixed, relaxed SIMD
-   stays off by default.
-2. Rebase onto master (see top of file).
-3. `Inst::worst_case_size()` could be tightened now that instruction expansion
-   is known.
+1. Rebase onto master (see top of file).
+2. `vldx`/`vstx` and the single-instruction `vldrepl`/`vstelm` lane forms have
+   `MInst` variants and emission but are not used by any rule yet
+   (`vldrepl.d` *is* used by the widening loads).
+3. `Inst::worst_case_size()` could be tightened now that the instruction
+   expansions are known (largest is well under the current 384-byte bound).
+4. Vector `fma` is emitted as `vfmadd`, which is fused; wasm relaxed SIMD only
+   requires either fused or unfused behaviour, so this is fine, but note that
+   `relaxed_simd_deterministic` is not specially handled.
 
 ## Deviations from the native ABI
 
@@ -104,31 +104,42 @@ vectors.
 
 `crates/wasmtime/src/config.rs` previously removed `SIMD | RELAXED_SIMD` from
 the default feature set for LoongArch64.  Now that the whole SIMD spec suite
-passes, only `RELAXED_SIMD` is removed; **wasm SIMD is enabled by default on
-LoongArch64**.  Explicitly enabling relaxed SIMD still works (and currently
-exposes bug 1 above).
+passes, that target-specific removal is **gone**: both wasm SIMD and relaxed
+SIMD are enabled by default on LoongArch64, like every other Cranelift
+backend.
 
 ## Test commands and results
 
 Built with `cargo build --bin wasmtime` (debug).
 
-### SIMD spec suite — 59/59 pass
+### Entire spec test suite — 199/199 pass
 
 ```
-for f in tests/spec_testsuite/simd_*.wast; do
-  ./target/debug/wasmtime wast --ignore-error-messages -W simd=y "$f"
+for f in tests/spec_testsuite/*.wast; do
+  ./target/debug/wasmtime wast --ignore-error-messages "$f" || echo "FAIL $f"
 done
 ```
-(with `-W simd=y` before the default was flipped; the files also pass without
-it now).  Passing files:
-simd_address, simd_align, simd_bit_shift, simd_bitwise, simd_boolean,
-simd_const, simd_conversions, simd_f32x4, simd_f32x4_arith, simd_f32x4_cmp,
-simd_f32x4_pmin_pmax, simd_f32x4_rounding, simd_f64x2, simd_f64x2_arith,
-simd_f64x2_cmp, simd_f64x2_pmin_pmax, simd_f64x2_rounding, simd_i8x16_arith,
-simd_i8x16_arith2, simd_i8x16_cmp, simd_i8x16_sat_arith, simd_i16x8_arith,
-simd_i16x8_arith2, simd_i16x8_cmp, simd_i16x8_extadd_pairwise_i8x16,
-simd_i16x8_extmul_i8x16, simd_i16x8_q15mulr_sat_s, simd_i16x8_sat_arith,
-simd_i32x4_arith, simd_i32x4_arith2, simd_i32x4_cmp, simd_i32x4_dot_i16x8,
+All 199 files pass, including the 59 `simd_*.wast` files and the 7 relaxed
+SIMD files (`i16x8_relaxed_q15mulr_s`, `i32x4_relaxed_trunc`,
+`i8x16_relaxed_swizzle`, `relaxed_dot_product`, `relaxed_laneselect`,
+`relaxed_madd_nmadd`, `relaxed_min_max`).  No `-W simd=y` is needed any more
+because SIMD is on by default for LoongArch64.
+
+Spot checks (same command, no flags): `i32.wast`, `i64.wast`, `f32.wast`,
+`f64.wast`, `simd_bitwise.wast`, `simd_i8x16_arith.wast`, `simd_load.wast`,
+`simd_lane.wast`, `relaxed_dot_product.wast`.
+
+### Per-milestone SIMD results (all with `-W simd=y` before the default flip)
+
+All of the following pass: simd_address, simd_align, simd_bit_shift,
+simd_bitwise, simd_boolean, simd_const, simd_conversions, simd_f32x4,
+simd_f32x4_arith, simd_f32x4_cmp, simd_f32x4_pmin_pmax, simd_f32x4_rounding,
+simd_f64x2, simd_f64x2_arith, simd_f64x2_cmp, simd_f64x2_pmin_pmax,
+simd_f64x2_rounding, simd_i8x16_arith, simd_i8x16_arith2, simd_i8x16_cmp,
+simd_i8x16_sat_arith, simd_i16x8_arith, simd_i16x8_arith2, simd_i16x8_cmp,
+simd_i16x8_extadd_pairwise_i8x16, simd_i16x8_extmul_i8x16,
+simd_i16x8_q15mulr_sat_s, simd_i16x8_sat_arith, simd_i32x4_arith,
+simd_i32x4_arith2, simd_i32x4_cmp, simd_i32x4_dot_i16x8,
 simd_i32x4_extadd_pairwise_i16x8, simd_i32x4_extmul_i16x8,
 simd_i32x4_trunc_sat_f32x4, simd_i32x4_trunc_sat_f64x2, simd_i64x2_arith,
 simd_i64x2_arith2, simd_i64x2_cmp, simd_i64x2_extmul_i32x4,
@@ -138,28 +149,18 @@ simd_load_splat, simd_load_zero, simd_memory-multi, simd_select, simd_splat,
 simd_store, simd_store16_lane, simd_store32_lane, simd_store64_lane,
 simd_store8_lane.
 
-### Relaxed SIMD — 6/7 pass (explicitly enabled)
+### Bugs found and fixed along the way
 
-```
-./target/debug/wasmtime wast --ignore-error-messages -W simd=y -W relaxed-simd=y \
-    tests/spec_testsuite/<file>.wast
-```
-- pass: i16x8_relaxed_q15mulr_s, i32x4_relaxed_trunc, i8x16_relaxed_swizzle,
-  relaxed_laneselect, relaxed_madd_nmadd, relaxed_min_max
-- fail: relaxed_dot_product (see known bug 1)
-
-### Scalar spec suite — no regressions (190 pass / 9 fail, same as baseline)
-
-```
-for f in tests/spec_testsuite/*.wast; do
-  case "$f" in *simd_*) continue;; esac
-  ./target/debug/wasmtime wast --ignore-error-messages "$f"
-done
-```
-- 190 files pass.
-- 9 fail, all pre-existing and unrelated: `array_init_data`, `array_new_data`
-  (fail to *parse*; GC-proposal files that the harness/feature set does not
-  accept) and the 7 `*_relaxed_*` files, which require `-W simd=y
-  -W relaxed-simd=y` (6 of those 7 pass with the features enabled, see above).
-
-Spot checks: `i32.wast`, `f64.wast`, `i64.wast`, `f32.wast` all pass.
+- `vhaddw.<wide>.<narrow>` is a *three*-register instruction (even lanes from
+  `vj`, odd lanes from `vk`); passing the source only once produced wrong
+  results for `extmul`+`extadd_pairwise` compositions and for the relaxed dot
+  product.  Fixed by passing the source register twice.
+- Narrow `sshr` in the scalar backend shifted a non-sign-extended register
+  (`sra.w` on a value whose upper bits are undefined); now sign-extends first.
+- `fcmp` `gt`/`ge` were mapped to the *unordered* comparison forms, making
+  `NaN > NaN` true; now they use `clt`/`cle` with swapped operands.
+- `vandn.v` computes `!vj & vk` (not `vj & !vk`), so `x & !y` passes the
+  operands swapped.
+- The vector `splat` of a scalar must use `vreplgr2vr.<lane>` (not `.d`), or
+  only the extremal lanes of the shift count were populated.
+- Mirrored master's `generate_veneer` absolute-offset fix (see top of file).

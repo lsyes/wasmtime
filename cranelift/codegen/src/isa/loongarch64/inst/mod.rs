@@ -1949,10 +1949,11 @@ impl Inst {
                 signed,
             } => write!(
                 out,
-                "vhaddw{:?}.{:?} {},{}",
+                "vhaddw{}.{:?} {},{},{}",
                 if *signed { "" } else { "u" },
                 lane,
                 wr(*rd),
+                r(*rs),
                 r(*rs)
             )
             .unwrap(),

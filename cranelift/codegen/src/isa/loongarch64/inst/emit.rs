@@ -1100,9 +1100,13 @@ impl Inst {
                 lane,
                 signed,
             } => {
-                sink.put4(enc_vv(
+                // `vhaddw.<wide>.<narrow> vd, vj, vk` takes the even lanes from
+                // `vj` and the odd lanes from `vk`; pass the source twice to
+                // get the pairwise sum of one vector.
+                sink.put4(enc_vvv(
                     vec_haddw_base(*lane, *signed),
                     reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
                     reg_enc(*rs),
                 ));
             }
