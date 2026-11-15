@@ -230,6 +230,18 @@ impl generated_code::Context for LoongArch64IsleContext<'_, '_, MInst, LoongArch
         Some(((n as u64) & (u64::from(ty.bits()) - 1)) as u8)
     }
 
+    /// Shift amount usable by `alsl.d`/`alsl.w` (which scale by 1, 2, 4, 8 or
+    /// 16), or `None` if the constant shift cannot be folded into an add.
+    fn alsl_shift(&mut self, ty: Type, n: i64) -> Option<u8> {
+        let mask = match ty.bits() {
+            32 => 31,
+            64 => 63,
+            _ => return None,
+        };
+        let shamt = ((n as u64) & mask) as u8;
+        (1..=4).contains(&shamt).then_some(shamt)
+    }
+
     fn int_compare(&mut self, kind: &IntCC, rs1: Reg, rs2: Reg) -> IntegerCompare {
         IntegerCompare {
             kind: *kind,

@@ -32,6 +32,41 @@
   (if-let imm (imm12_from_i64 n))
   (value_reg (loa_alu_rri12 (AluOPRRI.AddiD) (put_in_reg x) imm)))
 
+;; Fold a small constant shift into the add: `alsl.d`/`alsl.w` compute
+;; `(x << shamt) + y` in one instruction.  This shows up in address
+;; computations such as `base + (index << 2)`.
+(rule 3 (lower (iadd $I64 x (ishl $I64 y (i64_from_iconst n))))
+  (if-let shamt (alsl_shift $I64 n))
+  (value_reg (loa_alu_rrrshift
+    (AluRRRShiftOP.AlslD)
+    (put_in_reg y)
+    (put_in_reg x)
+    shamt)))
+
+(rule 4 (lower (iadd $I64 (ishl $I64 y (i64_from_iconst n)) x))
+  (if-let shamt (alsl_shift $I64 n))
+  (value_reg (loa_alu_rrrshift
+    (AluRRRShiftOP.AlslD)
+    (put_in_reg y)
+    (put_in_reg x)
+    shamt)))
+
+(rule 3 (lower (iadd $I32 x (ishl $I32 y (i64_from_iconst n))))
+  (if-let shamt (alsl_shift $I32 n))
+  (value_reg (loa_alu_rrrshift
+    (AluRRRShiftOP.AlslW)
+    (put_in_reg y)
+    (put_in_reg x)
+    shamt)))
+
+(rule 4 (lower (iadd $I32 (ishl $I32 y (i64_from_iconst n)) x))
+  (if-let shamt (alsl_shift $I32 n))
+  (value_reg (loa_alu_rrrshift
+    (AluRRRShiftOP.AlslW)
+    (put_in_reg y)
+    (put_in_reg x)
+    shamt)))
+
 ;;;; Rules for `isub` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule 0 (lower (isub (fits_in_32 (ty_int ty)) x y))

@@ -805,6 +805,9 @@
 (decl pure partial narrow_shift_imm (Type i64) u8)
 (extern constructor narrow_shift_imm narrow_shift_imm)
 
+(decl pure partial alsl_shift (Type i64) u8)
+(extern constructor alsl_shift alsl_shift)
+
 (decl cvt_float_to_int (WritableReg Reg Type Type bool bool bool) MInst)
 (rule (cvt_float_to_int rd rs from to signed saturating trap)
   (MInst.CvtFloatToInt rd rs from to signed saturating trap))
