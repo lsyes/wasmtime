@@ -878,6 +878,16 @@ impl MachInstLabelUse for LabelUse {
             }
             LabelUse::Branch26 => {
                 let word = u32::from_le_bytes(buffer[..4].try_into().unwrap());
+                // `b` (0x14) and `bl` (0x15) are the only users of this
+                // relocation.  If the opcode is something else a relocation
+                // was applied at the wrong offset, which would silently
+                // corrupt the instruction stream.
+                debug_assert!(
+                    matches!(word >> 26, 0x14 | 0x15),
+                    "Branch26 label use at offset {use_offset} (label {label_offset}, \
+                     buffer len {}) patches non-branch word {word:#010x}",
+                    buffer.len()
+                );
                 let val = ((offset >> 2) as u32) & ((1 << 26) - 1);
                 let word = (word & !((0xffff << 10) | 0x3ff))
                     | ((val & 0xffff) << 10)
@@ -935,10 +945,12 @@ impl MachInstLabelUse for LabelUse {
         4
     }
 
-    fn generate_veneer(self, buffer: &mut [u8], _veneer_offset: CodeOffset) -> (CodeOffset, Self) {
-        // Emit an unconditional `b` (B26) to the real target.
+    fn generate_veneer(self, buffer: &mut [u8], veneer_offset: CodeOffset) -> (CodeOffset, Self) {
+        // Emit an unconditional `b` (B26) to the real target.  The returned
+        // fixup offset is absolute within the buffer (it is used directly by
+        // `MachBuffer::emit_veneer`).
         buffer[..4].copy_from_slice(&enc_b(OP_B, 0).to_le_bytes());
-        (0, LabelUse::Branch26)
+        (veneer_offset, LabelUse::Branch26)
     }
 
     fn from_reloc(reloc: Reloc, addend: Addend) -> Option<Self> {

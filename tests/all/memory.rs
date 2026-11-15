@@ -23,7 +23,11 @@ fn module(engine: &Engine) -> Result<Module> {
             (2, &["i32.load16_s"]),
             (4, &["i32.load" /*, "f32.load"*/]),
             (8, &["i64.load" /*, "f64.load"*/]),
-            #[cfg(not(any(target_arch = "s390x", target_arch = "riscv64")))]
+            #[cfg(not(any(
+                target_arch = "s390x",
+                target_arch = "riscv64",
+                target_arch = "loongarch64"
+            )))]
             (16, &["v128.load"]),
         ]
         .iter()

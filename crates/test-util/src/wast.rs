@@ -518,6 +518,18 @@ impl Compiler {
                     return true;
                 }
 
+                // The LoongArch64 backend does not implement LSX (SIMD), the
+                // atomic instructions needed for the threads proposal, or the
+                // i128 operations used by the wide-arithmetic proposal yet.
+                if cfg!(target_arch = "loongarch64")
+                    && (config.simd()
+                        || config.relaxed_simd()
+                        || config.threads()
+                        || config.wide_arithmetic())
+                {
+                    return true;
+                }
+
                 false
             }
 
@@ -553,6 +565,7 @@ impl Compiler {
                     || cfg!(target_arch = "aarch64")
                     || cfg!(target_arch = "riscv64")
                     || cfg!(target_arch = "s390x")
+                    || cfg!(target_arch = "loongarch64")
             }
             Compiler::Winch => cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"),
             Compiler::CraneliftPulley => true,
