@@ -344,6 +344,43 @@
       (rs2 Reg)
       (mask Reg))
 
+    ;; Demote the two f64 lanes to the low f32 lanes, zeroing the rest
+    ;; (`vfcvt.s.d` with a zero low-half source).
+    (VecDemoteLow
+      (rd WritableReg)
+      (rs Reg)
+      (zero Reg))
+
+    ;; Promote the low half of the f32 lanes to f64 (`vfcvtl.d.s`).
+    (VecPromoteLow
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; Horizontally add adjacent pairs of lanes, widening the result
+    ;; (`vhaddw.*`).
+    (VecHAddW
+      (rd WritableReg)
+      (rs Reg)
+      (lane VecLane)
+      (signed bool))
+
+    ;; Convert a vector of floats to integers with round-toward-zero
+    ;; (`vftintrz.*`); this saturates on overflow, matching wasm `trunc_sat`.
+    (VecCvtRZ
+      (rd WritableReg)
+      (rs Reg)
+      (to VecLane)
+      (from VecLane)
+      (signed bool))
+
+    ;; Convert a vector of integers to floats (`vffint.*`).
+    (VecCvtIntToFloat
+      (rd WritableReg)
+      (rs Reg)
+      (to VecLane)
+      (from VecLane)
+      (signed bool))
+
     ;; Widen the low or high half of the lanes to double width
     ;; (`vsllwil.*` with a zero shift, or `vexth.*`).
     (VecWiden
@@ -577,6 +614,11 @@
   (AddSatS) (AddSatU) (SubSatS) (SubSatU)
   (Signcov)
   (AbsdS) (AbsdU)
+  ;; Interleaving/pick operations used by narrowing and pairwise adds.
+  (PickEv) (PickOd) (IlvlB) (IlvlH) (IlvlW) (IlvlD)
+  ;; Widening multiplies take the even/odd lanes of the source and produce
+  ;; double-width products (`vmulwev`/`vmulwod`).
+  (MulWev) (MulWod)
 ))
 
 ;; Unary vector operations.
@@ -614,10 +656,13 @@
   (Bitclri) (Bitrevi) (Bitseti)
 ))
 
-;; Vector floating-point comparison conditions (`vfcmp.cond.s/d`).
+;; Vector floating-point comparison conditions (`vfcmp.cond.s/d`).  The `Gt`,
+;; `Ge`, `Ugt` and `Uge` variants are the corresponding less-than forms with
+;; their operands swapped (emission performs the swap).
 (type VecFCmpCond (enum
   (Caf) (Cun) (Ceq) (Cueq) (Clt) (Cult) (Cle) (Cule)
-  (Cne) (Cor) (Cugt) (Cuge) (Cune)
+  (Cne) (Cor) (Cune)
+  (Gt) (Ge) (Ugt) (Uge)
 ))
 
 ;; An extractor matching 128-bit vector types with floating-point lanes.
@@ -705,12 +750,12 @@
 (rule (floatcc_to_veccond (FloatCC.UnorderedOrEqual)) (VecFCmpCond.Cueq))
 (rule (floatcc_to_veccond (FloatCC.LessThan)) (VecFCmpCond.Clt))
 (rule (floatcc_to_veccond (FloatCC.LessThanOrEqual)) (VecFCmpCond.Cle))
-(rule (floatcc_to_veccond (FloatCC.GreaterThan)) (VecFCmpCond.Cugt))
-(rule (floatcc_to_veccond (FloatCC.GreaterThanOrEqual)) (VecFCmpCond.Cuge))
+(rule (floatcc_to_veccond (FloatCC.GreaterThan)) (VecFCmpCond.Gt))
+(rule (floatcc_to_veccond (FloatCC.GreaterThanOrEqual)) (VecFCmpCond.Ge))
 (rule (floatcc_to_veccond (FloatCC.UnorderedOrLessThan)) (VecFCmpCond.Cult))
 (rule (floatcc_to_veccond (FloatCC.UnorderedOrLessThanOrEqual)) (VecFCmpCond.Cule))
-(rule (floatcc_to_veccond (FloatCC.UnorderedOrGreaterThan)) (VecFCmpCond.Cugt))
-(rule (floatcc_to_veccond (FloatCC.UnorderedOrGreaterThanOrEqual)) (VecFCmpCond.Cuge))
+(rule (floatcc_to_veccond (FloatCC.UnorderedOrGreaterThan)) (VecFCmpCond.Ugt))
+(rule (floatcc_to_veccond (FloatCC.UnorderedOrGreaterThanOrEqual)) (VecFCmpCond.Uge))
 
 ;; The lane width of a floating-point vector operation.
 (decl vec_float_lane (Type) VecLane)
@@ -735,11 +780,45 @@
         (_ Unit (emit (MInst.VecFma lane dst x y z))))
     (writable_reg_to_reg dst)))
 
+;; Demote the two f64 lanes to f32, zeroing the upper lanes.
+(decl vec_demote_low (Reg) Reg)
+(rule (vec_demote_low x)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (zero Reg (vec_repl_gpr (VecLane.D) (zero_reg)))
+        (_ Unit (emit (MInst.VecDemoteLow dst x zero))))
+    (writable_reg_to_reg dst)))
+
+;; Promote the low f32 lanes to f64.
+(decl vec_promote_low (Reg) Reg)
+(rule (vec_promote_low x)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecPromoteLow dst x))))
+    (writable_reg_to_reg dst)))
+
+;; Horizontally add adjacent lane pairs with widening.
+(decl vec_haddw (VecLane bool Reg) Reg)
+(rule (vec_haddw lane signed x)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecHAddW dst x lane signed))))
+    (writable_reg_to_reg dst)))
+
 ;; Widen the low or high half of the lanes of a vector.
 (decl vec_widen (VecLane bool bool Reg) Reg)
 (rule (vec_widen lane high signed x)
   (let ((dst WritableReg (temp_writable_reg $I8X16))
         (_ Unit (emit (MInst.VecWiden dst x lane high signed))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_cvt_rz (VecLane VecLane bool Reg) Reg)
+(rule (vec_cvt_rz to from signed x)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecCvtRZ dst x to from signed))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_cvt_int_to_float (VecLane VecLane bool Reg) Reg)
+(rule (vec_cvt_int_to_float to from signed x)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecCvtIntToFloat dst x to from signed))))
     (writable_reg_to_reg dst)))
 
 (decl vec_bitsel (Reg Reg Reg) Reg)

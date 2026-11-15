@@ -369,7 +369,9 @@
 (rule 0 (lower (sshr (fits_in_16 (ty_int ty)) x y))
   (value_reg (loa_alu_rrr
     (AluOPRRR.SraW)
-    (put_in_reg x)
+    ;; `sra.w` shifts the whole 32-bit register, so the value must first be
+    ;; sign-extended from its declared width.
+    (sext x)
     (mask_shift_amount ty (shift_amount y)))))
 
 (rule 1 (lower (sshr $I32 x y))
@@ -380,7 +382,7 @@
 
 (rule 3 (lower (sshr (fits_in_16 (ty_int ty)) x (i64_from_iconst n)))
   (if-let shamt (narrow_shift_imm ty n))
-  (value_reg (loa_alu_rrshift (AluOPRRShift.SraiW) (put_in_reg x) shamt)))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SraiW) (sext x) shamt)))
 
 (rule 4 (lower (sshr $I32 x (i64_from_iconst n)))
   (if-let shamt (shift_imm_from_i64 n))
@@ -1347,6 +1349,43 @@
 (rule 10 (lower (insertlane ty @ (ty_vec128 _) vec x (u8_from_uimm8 idx)))
   (value_reg (vec_ins_lane (vec_lane ty) (put_in_reg vec) (put_in_reg x) idx)))
 
+;;;; Rules for widening loads ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; `sload8x8`/`uload8x8` and friends load exactly 8 bytes and widen them to
+;; twice the lane width.  `vldrepl.d` loads those 8 bytes into the low half of
+;; a vector; a widening shift/extend then produces the result.
+(decl vec_widening_load (Type bool AMode MemFlagsData) Reg)
+(rule (vec_widening_load ty signed addr flags)
+  (let ((lane VecLane (vec_half_lane (vec_lane ty)))
+        (dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecLoadRepl dst (VecLane.D) flags addr)))
+        (v Reg (writable_reg_to_reg dst)))
+    (vec_widen lane false signed v)))
+
+(rule 10 (lower (sload8x8 _ (little_or_native_endian flags) addr offset))
+  (value_reg (vec_widening_load $I16X8 true
+    (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset)) flags)))
+
+(rule 10 (lower (uload8x8 _ (little_or_native_endian flags) addr offset))
+  (value_reg (vec_widening_load $I16X8 false
+    (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset)) flags)))
+
+(rule 10 (lower (sload16x4 _ (little_or_native_endian flags) addr offset))
+  (value_reg (vec_widening_load $I32X4 true
+    (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset)) flags)))
+
+(rule 10 (lower (uload16x4 _ (little_or_native_endian flags) addr offset))
+  (value_reg (vec_widening_load $I32X4 false
+    (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset)) flags)))
+
+(rule 10 (lower (sload32x2 _ (little_or_native_endian flags) addr offset))
+  (value_reg (vec_widening_load $I64X2 true
+    (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset)) flags)))
+
+(rule 10 (lower (uload32x2 _ (little_or_native_endian flags) addr offset))
+  (value_reg (vec_widening_load $I64X2 false
+    (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset)) flags)))
+
 ;;;; Rules for vector loads and stores ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule 10 (lower (load ty @ (ty_vec128 _) (little_or_native_endian flags) addr offset))
@@ -1448,6 +1487,176 @@
         (nv Reg (vec_repl_gpr (VecLane.D) nz))
         (mask Reg (vec_alu_rrr (VecALUOp.Sub) (VecLane.D) zero nv)))
     (value_reg (vec_bitsel (put_in_reg y) (put_in_reg x) mask))))
+
+;;;; Rules for `sqmul_round_sat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Signed-saturate `l`-width lanes into half-width lanes, taking the low half
+;; of the result.
+(decl vec_sat_narrow (VecLane Reg) Reg)
+(rule (vec_sat_narrow l a)
+  (let ((lo Reg (vec_repl_gpr l (loa_iconst $I64 (vec_narrow_lo l true))))
+        (hi Reg (vec_repl_gpr l (loa_iconst $I64 (vec_narrow_hi l true))))
+        (t Reg (vec_alu_rrr (VecALUOp.MaxS) l a lo))
+        (t2 Reg (vec_alu_rrr (VecALUOp.MinS) l t hi)))
+    (vec_alu_rrr (VecALUOp.PickEv) (vec_half_lane l) t2 t2)))
+
+;; wasm's `i16x8.q15mulr_sat_s`: `sat_i16((a * b + 0x4000) >> 15)`.  The
+;; products are computed at double width for the even and odd lanes separately,
+;; rounding-shifted, saturated back to 16 bits, and interleaved again.
+(rule 10 (lower (sqmul_round_sat $I16X8 x y))
+  (let ((sp VecLane (VecLane.H))
+        (wp VecLane (VecLane.W))
+        (a Reg (put_in_reg x))
+        (b Reg (put_in_reg y))
+        (k Reg (vec_repl_gpr wp (loa_iconst $I64 0x4000)))
+        (ev Reg (vec_alu_rrr (VecALUOp.MulWev) sp a b))
+        (od Reg (vec_alu_rrr (VecALUOp.MulWod) sp a b))
+        (ev2 Reg (vec_alu_rri
+                  (VecALUImmOp.Srai) wp
+                  (vec_alu_rrr (VecALUOp.Add) wp ev k)
+                  15))
+        (od2 Reg (vec_alu_rri
+                  (VecALUImmOp.Srai) wp
+                  (vec_alu_rrr (VecALUOp.Add) wp od k)
+                  15))
+        (sa Reg (vec_sat_narrow wp ev2))
+        (sb Reg (vec_sat_narrow wp od2)))
+    ;; `vilvl.h` interleaves the low halves of its second operand first.
+    (value_reg (vec_alu_rrr (VecALUOp.IlvlH) sp sb sa))))
+
+;;;; Rules for vector float <-> integer conversions ;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; `vftintrz.*` saturates on overflow and converts NaN to zero, which is
+;; exactly the `trunc_sat` semantics required by wasm.
+(rule 10 (lower (fcvt_to_sint_sat $I32X4 x @ (value_type $F32X4)))
+  (value_reg (vec_cvt_rz (VecLane.W) (VecLane.W) true (put_in_reg x))))
+
+(rule 10 (lower (fcvt_to_uint_sat $I32X4 x @ (value_type $F32X4)))
+  (value_reg (vec_cvt_rz (VecLane.W) (VecLane.W) false (put_in_reg x))))
+
+(rule 10 (lower (fcvt_to_sint_sat $I64X2 x @ (value_type $F64X2)))
+  (value_reg (vec_cvt_rz (VecLane.D) (VecLane.D) true (put_in_reg x))))
+
+(rule 10 (lower (fcvt_to_uint_sat $I64X2 x @ (value_type $F64X2)))
+  (value_reg (vec_cvt_rz (VecLane.D) (VecLane.D) false (put_in_reg x))))
+
+(rule 10 (lower (fcvt_from_sint $F32X4 x @ (value_type $I32X4)))
+  (value_reg (vec_cvt_int_to_float (VecLane.W) (VecLane.W) true (put_in_reg x))))
+
+(rule 10 (lower (fcvt_from_uint $F32X4 x @ (value_type $I32X4)))
+  (value_reg (vec_cvt_int_to_float (VecLane.W) (VecLane.W) false (put_in_reg x))))
+
+(rule 10 (lower (fcvt_from_sint $F64X2 x @ (value_type $I64X2)))
+  (value_reg (vec_cvt_int_to_float (VecLane.D) (VecLane.D) true (put_in_reg x))))
+
+(rule 10 (lower (fcvt_from_uint $F64X2 x @ (value_type $I64X2)))
+  (value_reg (vec_cvt_int_to_float (VecLane.D) (VecLane.D) false (put_in_reg x))))
+
+;;;; Rules for `popcnt` on vectors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (popcnt ty @ (ty_vec128 _) x))
+  (value_reg (vec_alu_rr (VecUnALUOp.Pcnt) (vec_lane ty) (put_in_reg x))))
+
+;;;; Rules for lane narrowing ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; The half-width lane selectors used to pack the narrowed lanes.
+(decl vec_half_lane (VecLane) VecLane)
+(rule (vec_half_lane (VecLane.H)) (VecLane.B))
+(rule (vec_half_lane (VecLane.W)) (VecLane.H))
+(rule (vec_half_lane (VecLane.D)) (VecLane.W))
+
+(decl vec_narrow_lo (VecLane bool) u64)
+(rule (vec_narrow_lo (VecLane.H) true) 0xffffffffffffff80)
+(rule (vec_narrow_lo (VecLane.H) false) 0)
+(rule (vec_narrow_lo (VecLane.W) true) 0xffffffffffff8000)
+(rule (vec_narrow_lo (VecLane.W) false) 0)
+(rule (vec_narrow_lo (VecLane.D) true) 0xffffffff80000000)
+(rule (vec_narrow_lo (VecLane.D) false) 0)
+
+(decl vec_narrow_hi (VecLane bool) u64)
+(rule (vec_narrow_hi (VecLane.H) true) 127)
+(rule (vec_narrow_hi (VecLane.H) false) 255)
+(rule (vec_narrow_hi (VecLane.W) true) 32767)
+(rule (vec_narrow_hi (VecLane.W) false) 65535)
+(rule (vec_narrow_hi (VecLane.D) true) 0x7fffffff)
+(rule (vec_narrow_hi (VecLane.D) false) 0xffffffff)
+
+(decl vec_narrow (VecLane bool Reg Reg) Reg)
+(rule (vec_narrow l true a b)
+  (let ((lo Reg (vec_repl_gpr l (loa_iconst $I64 (vec_narrow_lo l true))))
+        (hi Reg (vec_repl_gpr l (loa_iconst $I64 (vec_narrow_hi l true))))
+        (ta Reg (vec_alu_rrr (VecALUOp.MaxS) l a lo))
+        (ta2 Reg (vec_alu_rrr (VecALUOp.MinS) l ta hi))
+        (tb Reg (vec_alu_rrr (VecALUOp.MaxS) l b lo))
+        (tb2 Reg (vec_alu_rrr (VecALUOp.MinS) l tb hi)))
+    ;; `vpickev` picks the even lanes of its second operand first.
+    (vec_alu_rrr (VecALUOp.PickEv) (vec_half_lane l) tb2 ta2)))
+
+(rule (vec_narrow l false a b)
+  (let ((lo Reg (vec_repl_gpr l (loa_iconst $I64 (vec_narrow_lo l false))))
+        (hi Reg (vec_repl_gpr l (loa_iconst $I64 (vec_narrow_hi l false))))
+        (ta Reg (vec_alu_rrr (VecALUOp.MaxS) l a lo))
+        (ta2 Reg (vec_alu_rrr (VecALUOp.MinU) l ta hi))
+        (tb Reg (vec_alu_rrr (VecALUOp.MaxS) l b lo))
+        (tb2 Reg (vec_alu_rrr (VecALUOp.MinU) l tb hi)))
+    (vec_alu_rrr (VecALUOp.PickEv) (vec_half_lane l) tb2 ta2)))
+
+(rule 10 (lower (snarrow _ x @ (value_type ity) y))
+  (value_reg (vec_narrow (vec_lane ity) true (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (unarrow _ x @ (value_type ity) y))
+  (value_reg (vec_narrow (vec_lane ity) false (put_in_reg x) (put_in_reg y))))
+
+;; `uunarrow` treats its input lanes as unsigned, so only the upper bound
+;; needs clamping.
+(decl vec_narrow_uu (VecLane Reg Reg) Reg)
+(rule (vec_narrow_uu l a b)
+  (let ((hi Reg (vec_repl_gpr l (loa_iconst $I64 (vec_narrow_hi l false))))
+        (ta Reg (vec_alu_rrr (VecALUOp.MinU) l a hi))
+        (tb Reg (vec_alu_rrr (VecALUOp.MinU) l b hi)))
+    (vec_alu_rrr (VecALUOp.PickEv) (vec_half_lane l) tb ta)))
+
+(rule 10 (lower (uunarrow _ x @ (value_type ity) y))
+  (value_reg (vec_narrow_uu (vec_lane ity) (put_in_reg x) (put_in_reg y))))
+
+;;;; Rules for `fvpromote_low`/`fvdemote` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (fvpromote_low $F64X2 x @ (value_type $F32X4)))
+  (value_reg (vec_promote_low (put_in_reg x))))
+
+;; wasm's `f32x4.demote_f64x2_zero`: the low lanes are converted and the upper
+;; lanes zeroed.
+(rule 10 (lower (fvdemote $F32X4 x @ (value_type $F64X2)))
+  (value_reg (vec_demote_low (put_in_reg x))))
+
+;;;; Rules for `iadd_pairwise` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Special case: the widening pairwise add of a single input vector, as
+;; produced for wasm's `i16x8.extadd_pairwise_i8x16_s` and friends.  A single
+;; `vhaddw` computes it.
+(rule 12 (lower (iadd_pairwise $I16X8 (swiden_low _ x) (swiden_high _ x)))
+  (value_reg (vec_haddw (VecLane.B) true (put_in_reg x))))
+
+(rule 12 (lower (iadd_pairwise $I16X8 (uwiden_low _ x) (uwiden_high _ x)))
+  (value_reg (vec_haddw (VecLane.B) false (put_in_reg x))))
+
+(rule 12 (lower (iadd_pairwise $I32X4 (swiden_low _ x) (swiden_high _ x)))
+  (value_reg (vec_haddw (VecLane.H) true (put_in_reg x))))
+
+(rule 12 (lower (iadd_pairwise $I32X4 (uwiden_low _ x) (uwiden_high _ x)))
+  (value_reg (vec_haddw (VecLane.H) false (put_in_reg x))))
+
+;; General case: add the even and odd lanes of each operand, then concatenate
+;; the low halves of the two results.
+(rule 10 (lower (iadd_pairwise ty @ (ty_vec128 _) x y))
+  (let ((l VecLane (vec_lane ty))
+        (ex Reg (vec_alu_rrr (VecALUOp.PickEv) l (put_in_reg x) (put_in_reg x)))
+        (ox Reg (vec_alu_rrr (VecALUOp.PickOd) l (put_in_reg x) (put_in_reg x)))
+        (sx Reg (vec_alu_rrr (VecALUOp.Add) l ex ox))
+        (ey Reg (vec_alu_rrr (VecALUOp.PickEv) l (put_in_reg y) (put_in_reg y)))
+        (oy Reg (vec_alu_rrr (VecALUOp.PickOd) l (put_in_reg y) (put_in_reg y)))
+        (sy Reg (vec_alu_rrr (VecALUOp.Add) l ey oy)))
+    (value_reg (vec_alu_rrr (VecALUOp.IlvlD) (VecLane.D) sy sx))))
 
 ;;;; Rules for lane widening ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

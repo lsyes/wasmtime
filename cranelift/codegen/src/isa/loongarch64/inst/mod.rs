@@ -472,6 +472,26 @@ pub(crate) fn vec_alu_rrr_base(op: VecALUOp, lane: VecLane) -> u32 {
         (AbsdU, H) => 0x7062_8000,
         (AbsdU, W) => 0x7063_0000,
         (AbsdU, D) => 0x7063_8000,
+        (MulWev, B) => 0x7090_0000,
+        (MulWev, H) => 0x7090_8000,
+        (MulWev, W) => 0x7091_0000,
+        (MulWev, D) => 0x7091_8000,
+        (MulWod, B) => 0x7092_0000,
+        (MulWod, H) => 0x7092_8000,
+        (MulWod, W) => 0x7093_0000,
+        (MulWod, D) => 0x7093_8000,
+        (IlvlB, _) => 0x711a_0000,
+        (IlvlH, _) => 0x711a_8000,
+        (IlvlW, _) => 0x711b_0000,
+        (PickEv, B) => 0x711e_0000,
+        (PickEv, H) => 0x711e_8000,
+        (PickEv, W) => 0x711f_0000,
+        (PickEv, D) => 0x711f_8000,
+        (PickOd, B) => 0x7120_0000,
+        (PickOd, H) => 0x7120_8000,
+        (PickOd, W) => 0x7121_0000,
+        (PickOd, D) => 0x7121_8000,
+        (IlvlD, _) => 0x711b_8000,
     }
 }
 
@@ -502,6 +522,45 @@ pub(crate) fn vec_alu_rr_base(op: VecUnALUOp, lane: VecLane) -> u32 {
         (MaskLtZ, D) => 0x729c_4c00,
         (MaskNz, B) => 0x729c_6000,
         (MaskNz, lane) => panic!("vmsknz has no {lane:?} variant"),
+    }
+}
+
+/// The opcode base of a widening horizontal add (`vhaddw.<wide>.<narrow>`).
+pub(crate) fn vec_haddw_base(lane: VecLane, signed: bool) -> u32 {
+    use VecLane::*;
+    match (lane, signed) {
+        (B, true) => 0x7054_0000,  // vhaddw.h.b
+        (H, true) => 0x7054_8000,  // vhaddw.w.h
+        (W, true) => 0x7055_0000,  // vhaddw.d.w
+        (B, false) => 0x7058_0000, // vhaddw.hu.bu
+        (H, false) => 0x7058_8000, // vhaddw.wu.hu
+        (W, false) => 0x7059_0000, // vhaddw.du.wu
+        (D, _) => panic!("cannot widen 64-bit lanes"),
+    }
+}
+
+/// The opcode base of a float-to-integer vector conversion (round toward
+/// zero, saturating).
+pub(crate) fn vec_cvt_rz_base(to: VecLane, from: VecLane, signed: bool) -> u32 {
+    use VecLane::*;
+    match (to, from, signed) {
+        (W, W, true) => 0x729e_4800,  // vftintrz.w.s
+        (W, W, false) => 0x729e_7000, // vftintrz.wu.s
+        (D, D, true) => 0x729e_4c00,  // vftintrz.l.d
+        (D, D, false) => 0x729e_7400, // vftintrz.lu.d
+        _ => panic!("unsupported vector float->int conversion {from:?}->{to:?}"),
+    }
+}
+
+/// The opcode base of an integer-to-float vector conversion.
+pub(crate) fn vec_cvt_int_to_float_base(to: VecLane, from: VecLane, signed: bool) -> u32 {
+    use VecLane::*;
+    match (to, from, signed) {
+        (W, W, true) => 0x729e_0000,  // vffint.s.w
+        (W, W, false) => 0x729e_0400, // vffint.s.wu
+        (D, D, true) => 0x729e_0800,  // vffint.d.l
+        (D, D, false) => 0x729e_0c00, // vffint.d.lu
+        _ => panic!("unsupported vector int->float conversion {from:?}->{to:?}"),
     }
 }
 
@@ -712,8 +771,10 @@ pub(crate) fn vec_fcmp_base(cond: VecFCmpCond, lane: VecLane) -> u32 {
         Cult => 0x0c55_0000,
         Cun => 0x0c54_0000,
         Cune => 0x0c5c_0000,
-        Cugt => 0x0c55_0000, // `cult` with swapped operands
-        Cuge => 0x0c57_0000, // `cule` with swapped operands
+        Gt => 0x0c51_0000,  // `clt` with swapped operands
+        Ge => 0x0c53_0000,  // `cle` with swapped operands
+        Ugt => 0x0c55_0000, // `cult` with swapped operands
+        Uge => 0x0c57_0000, // `cule` with swapped operands
     };
     match lane {
         W => base,
@@ -1070,6 +1131,27 @@ fn loongarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor
             collector.reg_use(rs1);
             collector.reg_use(rs2);
             collector.reg_use(mask);
+            collector.reg_def(rd);
+        }
+        Inst::VecDemoteLow { rd, rs, zero } => {
+            collector.reg_use(rs);
+            collector.reg_use(zero);
+            collector.reg_def(rd);
+        }
+        Inst::VecPromoteLow { rd, rs } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecHAddW { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecCvtRZ { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecCvtIntToFloat { rd, rs, .. } => {
+            collector.reg_use(rs);
             collector.reg_def(rd);
         }
         Inst::VecWiden { rd, rs, .. } => {
@@ -1852,6 +1934,58 @@ impl Inst {
                 r(*rs1),
                 r(*rs2),
                 r(*mask)
+            )
+            .unwrap(),
+            Inst::VecDemoteLow { rd, rs, zero } => {
+                write!(out, "vfcvt.s.d {},{},{}", wr(*rd), r(*zero), r(*rs)).unwrap()
+            }
+            Inst::VecPromoteLow { rd, rs } => {
+                write!(out, "vfcvtl.d.s {},{}", wr(*rd), r(*rs)).unwrap()
+            }
+            Inst::VecHAddW {
+                rd,
+                rs,
+                lane,
+                signed,
+            } => write!(
+                out,
+                "vhaddw{:?}.{:?} {},{}",
+                if *signed { "" } else { "u" },
+                lane,
+                wr(*rd),
+                r(*rs)
+            )
+            .unwrap(),
+            Inst::VecCvtRZ {
+                rd,
+                rs,
+                to,
+                from,
+                signed,
+            } => write!(
+                out,
+                "vftintrz{:?}.{:?}.{:?} {},{}",
+                if *signed { "" } else { "u" },
+                to,
+                from,
+                wr(*rd),
+                r(*rs)
+            )
+            .unwrap(),
+            Inst::VecCvtIntToFloat {
+                rd,
+                rs,
+                to,
+                from,
+                signed,
+            } => write!(
+                out,
+                "vffint.{:?}.{:?}{} {},{}",
+                to,
+                from,
+                if *signed { "" } else { "u" },
+                wr(*rd),
+                r(*rs)
             )
             .unwrap(),
             Inst::VecWiden {

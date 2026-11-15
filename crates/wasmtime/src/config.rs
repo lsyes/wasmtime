@@ -2716,12 +2716,11 @@ impl Config {
             features.remove(WasmFeatures::THREADS);
         }
 
-        // The LoongArch64 backend does not implement the LSX vector extension
-        // yet, so SIMD is disabled by default on that target. Explicitly
-        // enabling the feature still produces a helpful error during
-        // validation.
+        // The LoongArch64 backend implements wasm SIMD with the LSX vector
+        // extension, but relaxed SIMD is not fully implemented yet (notably
+        // the relaxed dot product), so keep that proposal off by default.
         if self.compiler_target().architecture == target_lexicon::Architecture::LoongArch64 {
-            features.remove(WasmFeatures::SIMD | WasmFeatures::RELAXED_SIMD);
+            features.remove(WasmFeatures::RELAXED_SIMD);
         }
 
         // These features aren't included in the base sets above, so explicitly

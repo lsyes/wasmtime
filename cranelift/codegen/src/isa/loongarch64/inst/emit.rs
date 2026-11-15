@@ -1081,6 +1081,57 @@ impl Inst {
                     reg_enc(*mask),
                 ));
             }
+            Inst::VecDemoteLow { rd, rs, zero } => {
+                // `vfcvt.s.d vd, vj, vk`: the low lanes come from `vk`, the
+                // high lanes from `vj`.
+                sink.put4(enc_vvv(
+                    0x7146_8000,
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*zero),
+                    reg_enc(*rs),
+                ));
+            }
+            Inst::VecPromoteLow { rd, rs } => {
+                sink.put4(enc_vv(0x729d_f000, reg_enc(rd.to_reg()), reg_enc(*rs)));
+            }
+            Inst::VecHAddW {
+                rd,
+                rs,
+                lane,
+                signed,
+            } => {
+                sink.put4(enc_vv(
+                    vec_haddw_base(*lane, *signed),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                ));
+            }
+            Inst::VecCvtRZ {
+                rd,
+                rs,
+                to,
+                from,
+                signed,
+            } => {
+                sink.put4(enc_vv(
+                    vec_cvt_rz_base(*to, *from, *signed),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                ));
+            }
+            Inst::VecCvtIntToFloat {
+                rd,
+                rs,
+                to,
+                from,
+                signed,
+            } => {
+                sink.put4(enc_vv(
+                    vec_cvt_int_to_float_base(*to, *from, *signed),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                ));
+            }
             Inst::VecWiden {
                 rd,
                 rs,
@@ -1281,11 +1332,14 @@ impl Inst {
                 rs1,
                 rs2,
             } => {
-                let (op, swap) = match cond {
-                    VecFCmpCond::Cugt => (vec_fcmp_base(VecFCmpCond::Cult, *lane), true),
-                    VecFCmpCond::Cuge => (vec_fcmp_base(VecFCmpCond::Cule, *lane), true),
-                    _ => (vec_fcmp_base(*cond, *lane), false),
-                };
+                let swap = matches!(
+                    cond,
+                    VecFCmpCond::Gt
+                        | VecFCmpCond::Ge
+                        | VecFCmpCond::Ugt
+                        | VecFCmpCond::Uge
+                );
+                let op = vec_fcmp_base(*cond, *lane);
                 let (a, b) = if swap { (*rs2, *rs1) } else { (*rs1, *rs2) };
                 sink.put4(enc_vvv(op, reg_enc(rd.to_reg()), reg_enc(a), reg_enc(b)));
             }
