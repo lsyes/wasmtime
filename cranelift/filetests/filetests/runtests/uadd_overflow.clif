@@ -11,6 +11,7 @@ target pulley32be
 target pulley64
 target pulley64be
 
+target loongarch64
 function %uaddof_i64(i64, i64) -> i64, i8 {
 block0(v0: i64,v1: i64):
     v2, v3 = uadd_overflow v0, v1

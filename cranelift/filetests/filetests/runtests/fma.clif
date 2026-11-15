@@ -7,6 +7,7 @@ target x86_64 has_avx=false has_fma=false
 target riscv64
 target riscv64 has_c has_zcb
 
+target loongarch64
 function %fma_f32(f32, f32, f32) -> f32 {
 block0(v0: f32, v1: f32, v2: f32):
     v3 = fma v0, v1, v2

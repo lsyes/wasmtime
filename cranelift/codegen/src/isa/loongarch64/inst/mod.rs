@@ -1,16 +1,20 @@
 //! This module defines LoongArch64-specific machine instruction types.
+//!
+//! Some helpers (register aliases, encoding utilities, and instruction fields
+//! used only by a subset of lowering rules) are part of the backend's
+//! vocabulary and are intentionally kept even when not yet referenced.
+#![allow(dead_code)]
 
 use crate::binemit::{Addend, CodeOffset, Reloc};
 pub use crate::ir::condcodes::IntCC;
-use crate::ir::types::{self, F128, F32, F64, I128, I16, I32, I64, I8};
+use crate::ir::types::{F32, F64, F128, I8, I16, I32, I64, I128};
 pub use crate::ir::{ExternalName, MemFlagsData, Type};
-use crate::isa::{CallConv, FunctionAlignment};
+use crate::isa::FunctionAlignment;
 use crate::machinst::*;
 use crate::{CodegenError, CodegenResult, settings};
 
 pub use crate::ir::condcodes::FloatCC;
 
-use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::{Display, Formatter, Write};
@@ -24,22 +28,19 @@ pub use self::imms::*;
 pub mod args;
 pub use self::args::*;
 pub mod encode;
-pub use self::encode::*;
+pub(crate) use self::encode::*;
 pub mod emit;
 pub use self::emit::*;
 pub mod unwind;
 
 use crate::isa::loongarch64::abi::LoongArch64MachineDeps;
 
-
-
 pub(crate) type VecU8 = Vec<u8>;
 
 pub use crate::isa::loongarch64::lower::isle::generated_code::{
-    AluBitfieldOP, AluOPRRImm20, AluOPRRShift, AluOPRRI, AluOPRRR, AluRRRShiftOP, FpuCond, FpuOPRR,
-    FpuOPRRRR, FpuOPRRR, LoadOP, MInst as Inst, StoreOP, UnaryOP,
+    AluBitfieldOP, AluOPRRI, AluOPRRImm20, AluOPRRR, AluOPRRShift, AluRRRShiftOP, FpuCond, FpuOPRR,
+    FpuOPRRR, FpuOPRRRR, LoadOP, MInst as Inst, StoreOP, UnaryOP,
 };
-use crate::isa::loongarch64::lower::isle::generated_code::MInst;
 
 /// Additional information for `return_call[_ind]` instructions.
 #[derive(Clone, Debug)]
@@ -103,6 +104,7 @@ pub(crate) fn alu_rri12_base(op: AluOPRRI) -> u32 {
         Ori => 0x0380_0000,
         Xori => 0x03c0_0000,
         Slti => 0x0200_0000,
+        Sltui => 0x0240_0000,
         Lu52iD => 0x0300_0000,
     }
 }
@@ -442,9 +444,7 @@ fn loongarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor
             collector.reg_use(rs3);
             collector.reg_def(rd);
         }
-        Inst::Fcmp {
-            rd, rs1, rs2, ..
-        } => {
+        Inst::Fcmp { rd, rs1, rs2, .. } => {
             collector.reg_use(rs1);
             collector.reg_use(rs2);
             collector.reg_def(rd);
@@ -467,6 +467,11 @@ fn loongarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor
             collector.reg_use(rs1);
             collector.reg_use(rs2);
             collector.reg_late_use(cond);
+            collector.reg_def(rd);
+        }
+        Inst::FminMax { rd, rs1, rs2, .. } => {
+            collector.reg_use(rs1);
+            collector.reg_use(rs2);
             collector.reg_def(rd);
         }
         Inst::Load { rd, from, .. } => {
@@ -737,10 +742,13 @@ impl MachInst for Inst {
     }
 
     fn worst_case_size() -> CodeOffset {
-        // The largest single-instruction expansion is a trap (branch + break)
-        // or a 64-bit stack adjustment (four constant-building instructions
-        // plus an add).
-        84
+        // The largest single-instruction expansion is a trapping or saturating
+        // float-to-int conversion: three bounds checks (each a 64-bit constant
+        // load, comparison and branch), the conversion itself, the unsigned
+        // high-half fixup, and the out-of-line saturation/trap stubs.  That is
+        // well under 96 instructions; keep a generous bound here because this
+        // value only controls how eagerly out-of-line islands are emitted.
+        384
     }
 
     fn worst_case_island_growth() -> CodeOffset {
@@ -776,11 +784,14 @@ pub enum LabelUse {
     /// address.
     Pcala32,
     /// The `pcaddu12i` half of a PC-relative address materialization that was
-    /// split into two relocations.
-    PcalaHi20,
+    /// split into two relocations.  The payload is the relocation addend in
+    /// bytes, which must be folded into the PC-relative offset because the
+    /// symbol may be defined at a nonzero offset inside the function (for
+    /// example `symbol_value` with a nonzero field offset).
+    PcalaHi20(i32),
     /// The `addi.d` half of a PC-relative address materialization that was
-    /// split into two relocations.
-    PcalaLo12,
+    /// split into two relocations; see `PcalaHi20`.
+    PcalaLo12(i32),
     /// A 32-bit PC-relative data word (used by jump tables).
     Pcrel32,
 }
@@ -796,9 +807,10 @@ impl MachInstLabelUse for LabelUse {
             LabelUse::Branch21 | LabelUse::Branch21Fcc => ((1 << 20) - 1) * 4,
             // (2^25 - 1) * 4
             LabelUse::Branch26 => ((1 << 25) - 1) * 4,
-            LabelUse::Pcala32 | LabelUse::PcalaHi20 | LabelUse::PcalaLo12 | LabelUse::Pcrel32 => {
-                i32::MAX as CodeOffset
-            }
+            LabelUse::Pcala32
+            | LabelUse::PcalaHi20(_)
+            | LabelUse::PcalaLo12(_)
+            | LabelUse::Pcrel32 => i32::MAX as CodeOffset,
         }
     }
 
@@ -807,9 +819,10 @@ impl MachInstLabelUse for LabelUse {
             LabelUse::Branch16 => 1 << 17,
             LabelUse::Branch21 | LabelUse::Branch21Fcc => 1 << 22,
             LabelUse::Branch26 => 1 << 27,
-            LabelUse::Pcala32 | LabelUse::PcalaHi20 | LabelUse::PcalaLo12 | LabelUse::Pcrel32 => {
-                (i32::MAX as CodeOffset) + 1
-            }
+            LabelUse::Pcala32
+            | LabelUse::PcalaHi20(_)
+            | LabelUse::PcalaLo12(_)
+            | LabelUse::Pcrel32 => (i32::MAX as CodeOffset) + 1,
         }
     }
 
@@ -819,15 +832,23 @@ impl MachInstLabelUse for LabelUse {
             | LabelUse::Branch21
             | LabelUse::Branch21Fcc
             | LabelUse::Branch26
-            | LabelUse::PcalaHi20
-            | LabelUse::PcalaLo12
+            | LabelUse::PcalaHi20(_)
+            | LabelUse::PcalaLo12(_)
             | LabelUse::Pcrel32 => 4,
             LabelUse::Pcala32 => 8,
         }
     }
 
     fn patch(self, buffer: &mut [u8], use_offset: CodeOffset, label_offset: CodeOffset) {
-        let offset = (label_offset as i64) - (use_offset as i64);
+        // Symbol relocations may carry an addend (e.g. `symbol_value` with a
+        // nonzero offset); fold it into the PC-relative delta for the
+        // split pcala halves.  Branch label-uses always have a zero addend
+        // because `from_reloc` rejects nonzero addends for them.
+        let addend = match self {
+            LabelUse::PcalaHi20(addend) | LabelUse::PcalaLo12(addend) => i64::from(addend),
+            _ => 0,
+        };
+        let offset = (label_offset as i64) - (use_offset as i64) + addend;
         assert!(
             offset >= -(self.max_neg_range() as i64) && offset <= (self.max_pos_range() as i64),
             "{self:?} offset {offset} use_offset {use_offset} label_offset {label_offset}"
@@ -851,9 +872,8 @@ impl MachInstLabelUse for LabelUse {
             LabelUse::Branch21Fcc => {
                 let word = u32::from_le_bytes(buffer[..4].try_into().unwrap());
                 let val = ((offset >> 2) as u32) & ((1 << 21) - 1);
-                let word = (word & !((0xffff << 10) | 0x7))
-                    | ((val & 0xffff) << 10)
-                    | ((val >> 16) & 0x7);
+                let word =
+                    (word & !((0xffff << 10) | 0x7)) | ((val & 0xffff) << 10) | ((val >> 16) & 0x7);
                 buffer[..4].copy_from_slice(&word.to_le_bytes());
             }
             LabelUse::Branch26 => {
@@ -874,13 +894,13 @@ impl MachInstLabelUse for LabelUse {
                 buffer[..4].copy_from_slice(&w0.to_le_bytes());
                 buffer[4..8].copy_from_slice(&w1.to_le_bytes());
             }
-            LabelUse::PcalaHi20 => {
+            LabelUse::PcalaHi20(_) => {
                 let hi = ((offset + 0x800) >> 12) as u32 & 0xfffff;
                 let word = u32::from_le_bytes(buffer[..4].try_into().unwrap());
                 let word = (word & !(0xfffff << 5)) | (hi << 5);
                 buffer[..4].copy_from_slice(&word.to_le_bytes());
             }
-            LabelUse::PcalaLo12 => {
+            LabelUse::PcalaLo12(_) => {
                 // The `addi.d` follows the `pcaddu12i` by four bytes; the low
                 // 12 bits are the offset of the target from the
                 // `pcaddu12i` anchor.
@@ -915,23 +935,25 @@ impl MachInstLabelUse for LabelUse {
         4
     }
 
-    fn generate_veneer(
-        self,
-        buffer: &mut [u8],
-        _veneer_offset: CodeOffset,
-    ) -> (CodeOffset, Self) {
+    fn generate_veneer(self, buffer: &mut [u8], _veneer_offset: CodeOffset) -> (CodeOffset, Self) {
         // Emit an unconditional `b` (B26) to the real target.
         buffer[..4].copy_from_slice(&enc_b(OP_B, 0).to_le_bytes());
         (0, LabelUse::Branch26)
     }
 
-    fn from_reloc(reloc: Reloc, _addend: Addend) -> Option<Self> {
-        match reloc {
-            Reloc::LArchBranch26 => Some(LabelUse::Branch26),
-            Reloc::LArchBranch16 => Some(LabelUse::Branch16),
-            Reloc::LArchBranch21 => Some(LabelUse::Branch21),
-            Reloc::LArchPcalaHi20 => Some(LabelUse::PcalaHi20),
-            Reloc::LArchPcalaLo12 => Some(LabelUse::PcalaLo12),
+    fn from_reloc(reloc: Reloc, addend: Addend) -> Option<Self> {
+        match (reloc, addend) {
+            // Branch relocations target the start of a function and cannot
+            // represent a nonzero addend.
+            (Reloc::LArchBranch26, 0) => Some(LabelUse::Branch26),
+            (Reloc::LArchBranch16, 0) => Some(LabelUse::Branch16),
+            (Reloc::LArchBranch21, 0) => Some(LabelUse::Branch21),
+            (Reloc::LArchPcalaHi20, addend) => {
+                Some(LabelUse::PcalaHi20(i32::try_from(addend).ok()?))
+            }
+            (Reloc::LArchPcalaLo12, addend) => {
+                Some(LabelUse::PcalaLo12(i32::try_from(addend).ok()?))
+            }
             _ => None,
         }
     }
@@ -957,24 +979,24 @@ impl Inst {
             Inst::LoadInlineConst { rd, imm, .. } => {
                 write!(out, "li {},0x{:x}", wr(*rd), imm).unwrap()
             }
-            Inst::AluRRR { alu_op, rd, rs1, rs2 } => write!(
-                out,
-                "{:?} {},{},{}",
+            Inst::AluRRR {
                 alu_op,
-                wr(*rd),
-                r(*rs1),
-                r(*rs2)
-            )
-            .unwrap(),
+                rd,
+                rs1,
+                rs2,
+            } => write!(out, "{:?} {},{},{}", alu_op, wr(*rd), r(*rs1), r(*rs2)).unwrap(),
             Inst::AluRRImm12 {
                 alu_op,
                 rd,
                 rs,
                 imm,
             } => write!(out, "{:?} {},{},{}", alu_op, wr(*rd), r(*rs), imm).unwrap(),
-            Inst::AluRRShift { alu_op, rd, rs, imm } => {
-                write!(out, "{:?} {},{},{}", alu_op, wr(*rd), r(*rs), imm).unwrap()
-            }
+            Inst::AluRRShift {
+                alu_op,
+                rd,
+                rs,
+                imm,
+            } => write!(out, "{:?} {},{},{}", alu_op, wr(*rd), r(*rs), imm).unwrap(),
             Inst::AluRRImm20 { alu_op, rd, imm } => {
                 write!(out, "{:?} {},{}", alu_op, wr(*rd), imm).unwrap()
             }
@@ -984,16 +1006,7 @@ impl Inst {
                 rs,
                 msb,
                 lsb,
-            } => write!(
-                out,
-                "{:?} {},{},{},{}",
-                alu_op,
-                wr(*rd),
-                r(*rs),
-                msb,
-                lsb
-            )
-            .unwrap(),
+            } => write!(out, "{:?} {},{},{},{}", alu_op, wr(*rd), r(*rs), msb, lsb).unwrap(),
             Inst::AluRRRShift {
                 alu_op,
                 rd,
@@ -1019,15 +1032,7 @@ impl Inst {
                 rd,
                 rs1,
                 rs2,
-            } => write!(
-                out,
-                "{:?}.{ty} {},{},{}",
-                alu_op,
-                wr(*rd),
-                r(*rs1),
-                r(*rs2)
-            )
-            .unwrap(),
+            } => write!(out, "{:?}.{ty} {},{},{}", alu_op, wr(*rd), r(*rs1), r(*rs2)).unwrap(),
             Inst::FpuRR { alu_op, ty, rd, rs } => {
                 write!(out, "{:?}.{ty} {},{},", alu_op, wr(*rd), r(*rs)).unwrap()
             }
@@ -1062,12 +1067,10 @@ impl Inst {
                 r(*rs2)
             )
             .unwrap(),
-            Inst::Bitcast {
-                rd, rs, from, to,
-            } => write!(out, "bitcast {from}->{to} {},{},", wr(*rd), r(*rs)).unwrap(),
-            Inst::Select {
-                rd, cond, rs1, rs2,
-            } => write!(
+            Inst::Bitcast { rd, rs, from, to } => {
+                write!(out, "bitcast {from}->{to} {},{},", wr(*rd), r(*rs)).unwrap()
+            }
+            Inst::Select { rd, cond, rs1, rs2 } => write!(
                 out,
                 "select {},{},{},{}",
                 wr(*rd),
@@ -1091,9 +1094,22 @@ impl Inst {
                 r(*cond)
             )
             .unwrap(),
-            Inst::Load {
-                rd, op, from, ..
-            } => {
+            Inst::FminMax {
+                ty,
+                is_min,
+                rd,
+                rs1,
+                rs2,
+            } => write!(
+                out,
+                "{}.{ty} {},{},{}",
+                if *is_min { "fmin" } else { "fmax" },
+                wr(*rd),
+                r(*rs1),
+                r(*rs2)
+            )
+            .unwrap(),
+            Inst::Load { rd, op, from, .. } => {
                 write!(out, "{:?} {},", op, wr(*rd)).unwrap();
                 write!(out, "{from}").unwrap()
             }
@@ -1124,9 +1140,7 @@ impl Inst {
             Inst::CallInd { .. } => write!(out, "call_ind").unwrap(),
             Inst::ReturnCall { .. } => write!(out, "return_call").unwrap(),
             Inst::ReturnCallInd { .. } => write!(out, "return_call_ind").unwrap(),
-            Inst::TrapIf { cmp, trap_code } => {
-                write!(out, "trap_if {cmp} {trap_code:?}").unwrap()
-            }
+            Inst::TrapIf { cmp, trap_code } => write!(out, "trap_if {cmp} {trap_code:?}").unwrap(),
             Inst::Jal { label } => write!(out, "b {label:?}").unwrap(),
             Inst::CondBr { kind, .. } => write!(out, "br_if {kind}").unwrap(),
             Inst::LoadExtName { rd, name, offset } => {
@@ -1149,7 +1163,11 @@ impl Inst {
             Inst::Popcnt { rd, rs, ty } => {
                 write!(out, "popcnt.{ty} {},{}", wr(*rd), r(*rs)).unwrap()
             }
-            Inst::StackProbeLoop { guard_size, probe_count, tmp } => write!(
+            Inst::StackProbeLoop {
+                guard_size,
+                probe_count,
+                tmp,
+            } => write!(
                 out,
                 "stack_probe_loop guard={guard_size} count={probe_count} tmp={}",
                 wr(*tmp)
@@ -1159,7 +1177,7 @@ impl Inst {
             Inst::CvtFloatToInt {
                 rd,
                 rs,
-                from,
+                from: _,
                 to,
                 signed,
                 saturating,
@@ -1192,9 +1210,7 @@ impl Inst {
             .unwrap(),
             Inst::Unwind { inst } => write!(out, "unwind {inst:?}").unwrap(),
             Inst::DummyUse { reg } => write!(out, "dummy_use {}", r(*reg)).unwrap(),
-            Inst::EmitIsland { needed_space } => {
-                write!(out, "emit_island {needed_space}").unwrap()
-            }
+            Inst::EmitIsland { needed_space } => write!(out, "emit_island {needed_space}").unwrap(),
         }
     }
 }
@@ -1206,4 +1222,64 @@ pub(crate) fn reg_to_string(reg: Reg) -> String {
 
 pub(crate) fn writable_reg_to_string(reg: Writable<Reg>) -> String {
     reg_name(reg.to_reg())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The split `pcaddu12i`/`addi.d` pair must fold the relocation addend into
+    /// the PC-relative delta.  `pcaddu12i` adds `si20 << 12` to its own
+    /// address, and the following `addi.d` adds `(target - pcaddu12i) & 0xfff`.
+    #[test]
+    fn pcala_addend_is_folded_into_patch() {
+        let label: CodeOffset = 0x2000;
+
+        // No addend: high part 2, low part 0.
+        let mut hi = [0u8; 4];
+        LabelUse::PcalaHi20(0).patch(&mut hi, 0, label);
+        assert_eq!((u32::from_le_bytes(hi) >> 5) & 0xf_ffff, 2);
+        let mut lo = [0u8; 4];
+        LabelUse::PcalaLo12(0).patch(&mut lo, 4, label);
+        assert_eq!((u32::from_le_bytes(lo) >> 10) & 0xfff, 0);
+
+        // Positive addend crossing a 4 KiB boundary: high part 3.
+        let mut hi = [0u8; 4];
+        LabelUse::PcalaHi20(0x800).patch(&mut hi, 0, label);
+        assert_eq!((u32::from_le_bytes(hi) >> 5) & 0xf_ffff, 3);
+        // The low part is relative to the `pcaddu12i` (i.e. the addend is
+        // folded into `target - pcaddu12i`, not just the label offset).
+        let mut lo = [0u8; 4];
+        LabelUse::PcalaLo12(0x800).patch(&mut lo, 4, label);
+        assert_eq!((u32::from_le_bytes(lo) >> 10) & 0xfff, 0x800);
+
+        // Negative addend: -8 makes the target 8 bytes closer.
+        let mut hi = [0u8; 4];
+        LabelUse::PcalaHi20(-8).patch(&mut hi, 0, label);
+        assert_eq!((u32::from_le_bytes(hi) >> 5) & 0xf_ffff, 2);
+        let mut lo = [0u8; 4];
+        LabelUse::PcalaLo12(-8).patch(&mut lo, 4, label);
+        assert_eq!((u32::from_le_bytes(lo) >> 10) & 0xfff, 0xff8);
+    }
+
+    #[test]
+    fn from_reloc_rejects_nonzero_branch_addends() {
+        for addend in [0, 4, -4] {
+            assert_eq!(
+                LabelUse::from_reloc(Reloc::LArchPcalaHi20, addend),
+                Some(LabelUse::PcalaHi20(addend as i32))
+            );
+            assert_eq!(
+                LabelUse::from_reloc(Reloc::LArchPcalaLo12, addend),
+                Some(LabelUse::PcalaLo12(addend as i32))
+            );
+        }
+        assert_eq!(
+            LabelUse::from_reloc(Reloc::LArchBranch26, 0),
+            Some(LabelUse::Branch26)
+        );
+        assert_eq!(LabelUse::from_reloc(Reloc::LArchBranch26, 4), None);
+        assert_eq!(LabelUse::from_reloc(Reloc::LArchBranch16, -4), None);
+        assert_eq!(LabelUse::from_reloc(Reloc::LArchBranch21, 4), None);
+    }
 }

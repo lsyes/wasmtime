@@ -10,6 +10,7 @@ target pulley32be
 target pulley64
 target pulley64be
 
+target loongarch64
 function %brif_value(i8) -> i64 {
 block0(v0: i8):
     brif v0, block1, block2

@@ -16,6 +16,7 @@ target pulley64be
 ;; These values are special for RISC-V since it has a dedicated
 ;; instruction to generate them.
 
+target loongarch64
 function %special_f64_values() -> f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64 {
 block0:
     v0 = f64const -0x1.p0

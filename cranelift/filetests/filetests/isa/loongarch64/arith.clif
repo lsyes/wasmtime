@@ -1,0 +1,141 @@
+test compile
+target loongarch64
+
+function %iadd_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+  v2 = iadd v0, v1
+  return v2
+}
+; check: AddW $$a0,$$a0,$$a1
+
+function %iadd_i32_imm(i32) -> i32 {
+block0(v0: i32):
+  v1 = iconst.i32 42
+  v2 = iadd v0, v1
+  return v2
+}
+; check: AddiD $$a0,$$a0,+42
+
+function %imul_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+  v2 = imul v0, v1
+  return v2
+}
+; check: MulD $$a0,$$a0,$$a1
+
+function %udiv_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+  v2 = udiv v0, v1
+  return v2
+}
+; check: trap_if eq $$a1,$$zero
+; check: DivWu $$a0,$$a0,$$a1
+
+function %sdiv_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+  v2 = sdiv v0, v1
+  return v2
+}
+; check: trap_if eq $$a1,$$zero
+; check: trap_if ne $$t4,$$zero
+; check: DivD $$a0,$$a0,$$a1
+
+function %ushr_i32_imm(i32) -> i32 {
+block0(v0: i32):
+  v1 = iconst.i32 7
+  v2 = ushr v0, v1
+  return v2
+}
+; check: SrliW $$a0,$$a0,7
+
+function %rotl_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+  v2 = rotl v0, v1
+  return v2
+}
+; check: SubW $$a1,$$zero,$$a1
+; check: RotrD $$a0,$$a0,$$a1
+
+function %clz_i32(i32) -> i32 {
+block0(v0: i32):
+  v1 = clz v0
+  return v1
+}
+; check: ClzW $$a0,$$a0
+
+function %ctz_i64(i64) -> i64 {
+block0(v0: i64):
+  v1 = ctz v0
+  return v1
+}
+; check: CtzD $$a0,$$a0
+
+function %popcnt_i32(i32) -> i32 {
+block0(v0: i32):
+  v1 = popcnt v0
+  return v1
+}
+; check: popcnt.i32 $$a0,$$a0
+
+function %bswap_i32(i32) -> i32 {
+block0(v0: i32):
+  v1 = bswap v0
+  return v1
+}
+; check: Revb2w $$a0,$$a0
+; check: extend s64 $$a0,$$a0,32
+
+function %bitrev_i64(i64) -> i64 {
+block0(v0: i64):
+  v1 = bitrev v0
+  return v1
+}
+; check: BitrevD $$a0,$$a0
+
+function %bmask_i64(i64) -> i64 {
+block0(v0: i64):
+  v1 = bmask.i64 v0
+  return v1
+}
+; check: Sltu $$a0,$$zero,$$a0
+; check: SubD $$a0,$$zero,$$a0
+
+function %cls_i32(i32) -> i32 {
+block0(v0: i32):
+  v1 = cls v0
+  return v1
+}
+; check: ClzD $$t0,$$a6
+; check: AddiD $$a0,$$t0,-33
+
+function %extend_i32(i32) -> i64 {
+block0(v0: i32):
+  v1 = uextend.i64 v0
+  v2 = sextend.i64 v0
+  v3 = iadd v1, v2
+  return v3
+}
+; check: extend z64 $$a1,$$a0,32
+; check: extend s64 $$a0,$$a0,32
+; check: AddD $$a0,$$a1,$$a0
+
+function %select_i64(i8, i64, i64) -> i64 {
+block0(v0: i8, v1: i64, v2: i64):
+  v3 = select v0, v1, v2
+  return v3
+}
+; check: select $$a0,$$a3,$$a2,$$a1
+
+function %umulhi_i64(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+  v2 = umulhi v0, v1
+  return v2
+}
+; check: MulhDu $$a0,$$a0,$$a1
+
+function %smulhi_i32(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+  v2 = smulhi v0, v1
+  return v2
+}
+; check: MulhW $$a0,$$a0,$$a1

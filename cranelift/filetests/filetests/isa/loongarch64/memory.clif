@@ -1,0 +1,73 @@
+test compile
+target loongarch64
+
+function %load_i32(i64) -> i32 {
+block0(v0: i64):
+  v1 = load.i32 v0
+  return v1
+}
+; check: LdW $$a0,0($$a0)
+
+function %load_i64_offset(i64) -> i64 {
+block0(v0: i64):
+  v1 = load.i64 v0+8
+  return v1
+}
+; check: LdD $$a0,8($$a0)
+
+function %load_i32_big_offset(i64) -> i32 {
+block0(v0: i64):
+  v1 = load.i32 v0+10000
+  return v1
+}
+; check: LdW $$a0,10000($$a0)
+
+function %load_u8_s16(i64) -> i32 {
+block0(v0: i64):
+  v1 = uload8.i32 v0+3
+  v2 = sload16.i32 v0+5
+  v3 = iadd v1, v2
+  return v3
+}
+; check: LdBu $$a1,3($$a0)
+; check: LdH $$a0,5($$a0)
+
+function %store_i32(i64, i32) {
+block0(v0: i64, v1: i32):
+  store v1, v0+12
+  return
+}
+; check: StW $$a1,12($$a0)
+
+function %store_i64_big_offset(i64, i64) {
+block0(v0: i64, v1: i64):
+  store v1, v0+100000
+  return
+}
+; check: StD $$a1,100000($$a0)
+
+function %stack_slot(i32) -> i32 {
+  ss0 = explicit_slot 8
+block0(v0: i32):
+  v1 = stack_addr.i64 ss0
+  store v0, v1
+  v2 = load.i32 v1
+  return v2
+}
+; check: la $$a0,0(slot)
+; check: StW $$a1,0($$a0)
+; check: LdW $$a0,0($$a0)
+
+function %load_f32(i64) -> f32 {
+block0(v0: i64):
+  v1 = load.f32 v0+4
+  return v1
+}
+; check: FldS $$f0,4($$a0)
+
+function %store_f64(i64, f64) {
+block0(v0: i64, v1: f64):
+  store v1, v0+16
+  return
+}
+; check: FstD $$f0,16($$a0)

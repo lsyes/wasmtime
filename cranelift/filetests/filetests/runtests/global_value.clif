@@ -8,6 +8,7 @@ target riscv64 has_c has_zcb
 
 
 
+target loongarch64
 function %simple(i64 vmctx) -> i64 {
     gv0 = vmctx
 

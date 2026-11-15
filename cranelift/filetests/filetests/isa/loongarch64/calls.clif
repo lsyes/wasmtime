@@ -1,0 +1,36 @@
+test compile
+target loongarch64
+
+function %callee_i64(i64) -> i64 {
+block0(v0: i64):
+  v1 = iconst.i64 1
+  v2 = iadd v0, v1
+  return v2
+}
+; check: AddiD $$a0,$$a0,+1
+
+function %call_near(i64) -> i64 {
+  fn0 = colocated %callee_i64(i64) -> i64
+block0(v0: i64):
+  v1 = call fn0(v0)
+  return v1
+}
+; check: call
+; check: LdD $$ra,8(sp)
+
+function %call_far(i64) -> i64 {
+  fn0 = %callee_i64(i64) -> i64
+block0(v0: i64):
+  v1 = call fn0(v0)
+  return v1
+}
+; check: la $$a1,TestCase(%callee_i64) + 0
+; check: call_ind
+
+function %call_indirect(i64, i64) -> i64 {
+  sig0 = (i64) -> i64
+block0(v0: i64, v1: i64):
+  v2 = call_indirect sig0, v0(v1)
+  return v2
+}
+; check: call_ind

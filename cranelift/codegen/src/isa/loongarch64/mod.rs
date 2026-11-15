@@ -1,6 +1,7 @@
 //! LoongArch64 (LP64D) Instruction Set Architecture.
 
 use crate::dominator_tree::DominatorTree;
+use crate::ir;
 use crate::ir::{Function, Type};
 use crate::isa::loongarch64::settings as loongarch_settings;
 use crate::isa::{
@@ -14,7 +15,6 @@ use crate::machinst::{
 };
 use crate::result::CodegenResult;
 use crate::settings::{self as shared_settings, Flags};
-use crate::{CodegenError, ir};
 use alloc::string::String;
 use alloc::{boxed::Box, vec::Vec};
 use core::fmt;

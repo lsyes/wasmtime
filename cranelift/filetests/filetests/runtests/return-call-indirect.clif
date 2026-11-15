@@ -19,6 +19,7 @@ target pulley64be
 
 ;;;; Test passing `i64`s ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+target loongarch64
 function %callee_i64(i64) -> i64 tail {
 block0(v0: i64):
     v2 = iconst.i64 10

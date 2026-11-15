@@ -13,6 +13,7 @@ target pulley32be
 target pulley64
 target pulley64be
 
+target loongarch64
 function %unsigned_shift_right_shift_left_i8(i8) -> i8 {
 block0(v0: i8):
     v1 = iconst.i8 5

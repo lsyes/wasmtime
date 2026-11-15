@@ -13,6 +13,7 @@ target pulley64
 target pulley64be
 
 
+target loongarch64
 function %callee_indirect(i64) -> i64 {
 block0(v0: i64):
     v2 = iconst.i64 10

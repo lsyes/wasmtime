@@ -155,16 +155,16 @@ mod tests {
             0x1424_68a4
         );
         assert_eq!(
-            enc_rr_imm(
-                alu_rrshift_base(AluOPRRShift::SlliD),
-                x_reg(4),
-                x_reg(5),
-                3
-            ),
+            enc_rr_imm(alu_rrshift_base(AluOPRRShift::SlliD), x_reg(4), x_reg(5), 3),
             0x0041_0ca4
         );
         assert_eq!(
-            enc_rrr(fpu_rrr_base(FpuOPRRR::Fadd, F64), f_reg(1), f_reg(2), f_reg(3)),
+            enc_rrr(
+                fpu_rrr_base(FpuOPRRR::Fadd, F64),
+                f_reg(1),
+                f_reg(2),
+                f_reg(3)
+            ),
             0x0101_0c41
         );
         assert_eq!(
@@ -172,10 +172,7 @@ mod tests {
             0x0d00_0c41
         );
         assert_eq!(enc_b(OP_B, 0x48), 0x5000_4800);
-        assert_eq!(
-            enc_cond16(OP_BEQ, x_reg(4), x_reg(5), 0x38),
-            0x5800_3885
-        );
+        assert_eq!(enc_cond16(OP_BEQ, x_reg(4), x_reg(5), 0x38), 0x5800_3885);
         assert_eq!(enc_cond21_zero(OP_BEQZ, x_reg(4), 0x20), 0x4000_2080);
         assert_eq!(enc_cond21_fcc(OP_BCEQZ, 0, 0x18), 0x4800_1800);
         assert_eq!(enc_cond21_fcc(OP_BCNEZ, 1, 0x14), 0x4800_1520);

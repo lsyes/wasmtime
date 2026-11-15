@@ -2,12 +2,12 @@
 
 use crate::ir::{self, MemFlags, TrapCode};
 use crate::isa::loongarch64::inst::*;
-use crate::machinst::*;
 use cranelift_control::ControlPlane;
 
 pub struct EmitInfo {
-    #[expect(dead_code, reason = "may want to be used in the future")]
+    #[allow(dead_code)]
     shared_flag: settings::Flags,
+    #[allow(dead_code)]
     isa_flags: crate::isa::loongarch64::settings::Flags,
 }
 
@@ -76,7 +76,12 @@ impl EmitState {
 pub(crate) fn emit_load_imm(sink: &mut MachBuffer<Inst>, rd: Writable<Reg>, value: u64) {
     let rd = rd.to_reg();
     if value == 0 {
-        sink.put4(enc_rri12(alu_rri12_base(AluOPRRI::AddiD), rd, zero_reg(), 0));
+        sink.put4(enc_rri12(
+            alu_rri12_base(AluOPRRI::AddiD),
+            rd,
+            zero_reg(),
+            0,
+        ));
         return;
     }
     if let Some(imm) = Imm12::maybe_from_i64(value as i64) {
@@ -94,12 +99,7 @@ pub(crate) fn emit_load_imm(sink: &mut MachBuffer<Inst>, rd: Writable<Reg>, valu
     let hi20 = ((value >> 12) & 0xf_ffff) as u32;
     sink.put4(enc_ri20(alu_imm20_base(AluOPRRImm20::Lu12iW), rd, hi20));
     if lo != 0 {
-        sink.put4(enc_rri12(
-            alu_rri12_base(AluOPRRI::Ori),
-            rd,
-            rd,
-            lo,
-        ));
+        sink.put4(enc_rri12(alu_rri12_base(AluOPRRI::Ori), rd, rd, lo));
     }
     if sext32 != value {
         let lo20 = ((value >> 32) & 0xf_ffff) as u32;
@@ -108,12 +108,7 @@ pub(crate) fn emit_load_imm(sink: &mut MachBuffer<Inst>, rd: Writable<Reg>, valu
         let sign = ((value >> 51) & 1) as u32;
         let top_sign_ext = if sign != 0 { 0xfff } else { 0 };
         if top != top_sign_ext {
-            sink.put4(enc_rri12(
-                alu_rri12_base(AluOPRRI::Lu52iD),
-                rd,
-                rd,
-                top,
-            ));
+            sink.put4(enc_rri12(alu_rri12_base(AluOPRRI::Lu52iD), rd, rd, top));
         }
     }
 }
@@ -154,12 +149,7 @@ fn emit_materialize_addr(
     sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Pcala32);
     let rd = rd.to_reg();
     sink.put4(enc_ri20(alu_imm20_base(AluOPRRImm20::Pcaddu12i), rd, 0));
-    sink.put4(enc_rri12(
-        alu_rri12_base(AluOPRRI::AddiD),
-        rd,
-        rd,
-        0,
-    ));
+    sink.put4(enc_rri12(alu_rri12_base(AluOPRRI::AddiD), rd, rd, 0));
 }
 
 /// Emit a load, handling out-of-range offsets and PC-relative addresses.
@@ -180,7 +170,12 @@ fn emit_load(sink: &mut MachBuffer<Inst>, state: &mut EmitState, inst: &Inst) {
             if let Some(tc) = flags.trap_code() {
                 sink.add_trap(tc);
             }
-            sink.put4(enc_load_store(load_base(*op), rd.to_reg(), base, imm.bits()));
+            sink.put4(enc_load_store(
+                load_base(*op),
+                rd.to_reg(),
+                base,
+                imm.bits(),
+            ));
         }
         (Some(base), None) => {
             let tmp = writable_spilltmp_reg();
@@ -208,13 +203,7 @@ fn emit_load(sink: &mut MachBuffer<Inst>, state: &mut EmitState, inst: &Inst) {
 }
 
 fn emit_store(sink: &mut MachBuffer<Inst>, state: &mut EmitState, inst: &Inst) {
-    let Inst::Store {
-        to,
-        op,
-        flags,
-        src,
-    } = inst
-    else {
+    let Inst::Store { to, op, flags, src } = inst else {
         unreachable!()
     };
     let base = to.get_base_register();
@@ -354,11 +343,7 @@ impl Inst {
                 ));
             }
             Inst::AluRRImm20 { alu_op, rd, imm } => {
-                sink.put4(enc_ri20(
-                    alu_imm20_base(*alu_op),
-                    rd.to_reg(),
-                    imm.bits(),
-                ));
+                sink.put4(enc_ri20(alu_imm20_base(*alu_op), rd.to_reg(), imm.bits()));
             }
             Inst::AluBitfield {
                 alu_op,
@@ -406,12 +391,7 @@ impl Inst {
                 rs1,
                 rs2,
             } => {
-                sink.put4(enc_rrr(
-                    fpu_rrr_base(*alu_op, *ty),
-                    rd.to_reg(),
-                    *rs1,
-                    *rs2,
-                ));
+                sink.put4(enc_rrr(fpu_rrr_base(*alu_op, *ty), rd.to_reg(), *rs1, *rs2));
             }
             Inst::FpuRR { alu_op, ty, rd, rs } => {
                 sink.put4(enc_rr(fpu_rr_base(*alu_op, *ty), rd.to_reg(), *rs));
@@ -450,36 +430,23 @@ impl Inst {
                 // Materialize fcc0 into the destination GPR.
                 sink.put4(0x0114_dc00 | reg_enc(rd.to_reg()));
             }
-            Inst::Bitcast {
-                rd,
-                rs,
-                from,
-                to,
-            } => {
+            Inst::Bitcast { rd, rs, from, to } => {
                 let base = match (*from, *to) {
-                    (I32, F32) => 0x0114_a400,  // movgr2fr.w
-                    (I64, F64) => 0x0114_a800,  // movgr2fr.d
-                    (F32, I32) => 0x0114_b400,  // movfr2gr.s
-                    (F64, I64) => 0x0114_b800,  // movfr2gr.d
+                    (I32, F32) => 0x0114_a400, // movgr2fr.w
+                    (I64, F64) => 0x0114_a800, // movgr2fr.d
+                    (F32, I32) => 0x0114_b400, // movfr2gr.s
+                    (F64, I64) => 0x0114_b800, // movfr2gr.d
                     _ => panic!("unsupported bitcast {from} -> {to}"),
                 };
                 sink.put4(enc_rr(base, rd.to_reg(), *rs));
             }
-            Inst::Select {
-                rd,
-                cond,
-                rs1,
-                rs2,
-            } => {
+            Inst::Select { rd, cond, rs1, rs2 } => {
                 let tmp = spilltmp_reg();
-                // tmp = cond == 0 ? rs1 : 0
-                sink.put4(enc_rrr(
-                    alu_rrr_base(AluOPRRR::MaskEqz),
-                    tmp,
-                    *rs1,
-                    *cond,
-                ));
-                // rd = cond != 0 ? rs2 : 0
+                // `maskeqz rd, rj, rk` keeps `rj` when `rk` is nonzero;
+                // `masknez rd, rj, rk` keeps `rj` when `rk` is zero.
+                // tmp = cond != 0 ? rs1 : 0
+                sink.put4(enc_rrr(alu_rrr_base(AluOPRRR::MaskEqz), tmp, *rs1, *cond));
+                // rd = cond == 0 ? rs2 : 0
                 sink.put4(enc_rrr(
                     alu_rrr_base(AluOPRRR::MaskNez),
                     rd.to_reg(),
@@ -492,6 +459,41 @@ impl Inst {
                     rd.to_reg(),
                     tmp,
                 ));
+            }
+            Inst::FminMax {
+                ty,
+                is_min,
+                rd,
+                rs1,
+                rs2,
+            } => {
+                // CLIF's `fmin`/`fmax` propagate NaNs, while the base ISA's
+                // FMIN/FMAX return the non-NaN operand when one input is NaN.
+                // Check both inputs and substitute a canonical NaN if either
+                // one is NaN; FMIN/FMAX already implement the signed-zero and
+                // ordering rules for non-NaN inputs.
+                let label_nan = sink.get_label();
+                let label_done = sink.get_label();
+                emit_fcmp(sink, *ty, FpuCond::Cun, *rs1, *rs1);
+                emit_branch_fcc(sink, label_nan, true);
+                emit_fcmp(sink, *ty, FpuCond::Cun, *rs2, *rs2);
+                emit_branch_fcc(sink, label_nan, true);
+                let op = if *is_min {
+                    FpuOPRRR::Fmin
+                } else {
+                    FpuOPRRR::Fmax
+                };
+                sink.put4(enc_rrr(fpu_rrr_base(op, *ty), rd.to_reg(), *rs1, *rs2));
+                emit_b(sink, label_done);
+                sink.bind_label(label_nan, &mut state.ctrl_plane);
+                let (bits, mov) = match *ty {
+                    F32 => (0x7fc0_0000u64, 0x0114_9400u32), // canonical f32 NaN
+                    F64 => (0x7ff8_0000_0000_0000u64, 0x0114_9800u32),
+                    _ => panic!("unsupported fmin/fmax type {ty}"),
+                };
+                emit_fconst(sink, *ty, bits, fscratch());
+                sink.put4(enc_rr(mov, rd.to_reg(), fscratch()));
+                sink.bind_label(label_done, &mut state.ctrl_plane);
             }
             Inst::FpuSelect {
                 ty,
@@ -508,16 +510,19 @@ impl Inst {
                     zero_reg(),
                     *cond,
                 ));
-                // movgr2cf fcc0, tmp
-                sink.put4(0x0114_d800 | reg_enc(tmp));
+                // movgr2cf $fcc0, tmp
+                sink.put4(0x0114_d800 | (reg_enc(tmp) << 5));
                 // fsel.<ty> rd, rs1, rs2, fcc0
                 let base = match *ty {
                     F32 => 0x0d00_0000,
                     F64 => 0x0d00_0000,
                     _ => panic!("unsupported fsel type {ty}"),
                 };
+                // `fsel rd, rj, rk, fcc` selects `rj` when `fcc` is clear and
+                // `rk` when it is set, so the operands are swapped relative to
+                // the (cond ? rs1 : rs2) convention.
                 sink.put4(
-                    base | reg_enc(rd.to_reg()) | (reg_enc(*rs1) << 5) | (reg_enc(*rs2) << 10),
+                    base | reg_enc(rd.to_reg()) | (reg_enc(*rs2) << 5) | (reg_enc(*rs1) << 10),
                 );
             }
             inst @ Inst::Load { .. } => emit_load(sink, state, inst),
@@ -549,22 +554,12 @@ impl Inst {
                                 0,
                             ));
                         }
-                        32 => sink.put4(enc_rrr(
-                            alu_rrr_base(AluOPRRR::Or),
-                            rd,
-                            *rn,
-                            zero_reg(),
-                        )),
+                        32 => sink.put4(enc_rrr(alu_rrr_base(AluOPRRR::Or), rd, *rn, zero_reg())),
                         _ => panic!("unsupported sign extension {from_bits}->{to_bits}"),
                     }
                 } else {
                     match from_bits {
-                        8 => sink.put4(enc_rri12(
-                            alu_rri12_base(AluOPRRI::Andi),
-                            rd,
-                            *rn,
-                            0xff,
-                        )),
+                        8 => sink.put4(enc_rri12(alu_rri12_base(AluOPRRI::Andi), rd, *rn, 0xff)),
                         16 => sink.put4(enc_bitfield(
                             bitfield_base(AluBitfieldOP::BstrpickD),
                             rd,
@@ -699,24 +694,22 @@ impl Inst {
                 taken,
                 not_taken,
                 kind,
-            } => {
-                match (taken, not_taken) {
-                    (CondBrTarget::Label(l), CondBrTarget::Fallthrough) => {
-                        emit_cond_branch(sink, state, *kind, *l);
-                    }
-                    (CondBrTarget::Fallthrough, CondBrTarget::Label(l)) => {
-                        emit_cond_branch(sink, state, kind.inverse(), *l);
-                    }
-                    (CondBrTarget::Label(l1), CondBrTarget::Label(l2)) => {
-                        emit_cond_branch(sink, state, *kind, *l1);
-                        let start = sink.cur_offset();
-                        sink.use_label_at_offset(start, *l2, LabelUse::Branch26);
-                        sink.add_uncond_branch(start, start + 4, *l2);
-                        sink.put4(enc_b(OP_B, 0));
-                    }
-                    (CondBrTarget::Fallthrough, CondBrTarget::Fallthrough) => {}
+            } => match (taken, not_taken) {
+                (CondBrTarget::Label(l), CondBrTarget::Fallthrough) => {
+                    emit_cond_branch(sink, state, *kind, *l);
                 }
-            }
+                (CondBrTarget::Fallthrough, CondBrTarget::Label(l)) => {
+                    emit_cond_branch(sink, state, kind.inverse(), *l);
+                }
+                (CondBrTarget::Label(l1), CondBrTarget::Label(l2)) => {
+                    emit_cond_branch(sink, state, *kind, *l1);
+                    let start = sink.cur_offset();
+                    sink.use_label_at_offset(start, *l2, LabelUse::Branch26);
+                    sink.add_uncond_branch(start, start + 4, *l2);
+                    sink.put4(enc_b(OP_B, 0));
+                }
+                (CondBrTarget::Fallthrough, CondBrTarget::Fallthrough) => {}
+            },
             Inst::LoadExtName { rd, name, offset } => {
                 // Materialize the symbol address using a PC-relative
                 // pcaddu12i/addi.d pair.
@@ -828,9 +821,11 @@ impl Inst {
                     tmp2.to_reg(),
                     tmp1.to_reg(),
                 ));
-                // Jump to the table entry. The table starts 16 bytes after the
-                // pcaddu12i, and the jirl is 12 bytes after it.
-                sink.put4(enc_jirl(zero_reg(), tmp2.to_reg(), 4));
+                // Jump to the table entry.  `tmp2` currently holds
+                // `pc + 4*index`, where `pc` is the address of the
+                // `pcaddu12i`; the jump table starts 16 bytes after it (three
+                // more instructions, including this `jirl`).
+                sink.put4(enc_jirl(zero_reg(), tmp2.to_reg(), 16));
                 let _ = pc;
 
                 // Emit the jump table: one 4-byte `b` per target.
@@ -997,7 +992,6 @@ fn emit_cond_branch(
             sink.put4(enc_cond16(OP_BGEU, kind.rs2, kind.rs1, 0));
             return;
         }
-        IntCC::SignedGreaterThanOrEqual | IntCC::UnsignedGreaterThanOrEqual => unreachable!(),
     };
     sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Branch16);
     sink.put4(enc_cond16(base, kind.rs1, kind.rs2, 0));
@@ -1005,11 +999,13 @@ fn emit_cond_branch(
 
 fn emit_popcnt(sink: &mut MachBuffer<Inst>, rd: Reg, rs: Reg, ty: Type) {
     if ty.bits() <= 32 {
+        // Zero-extend just the bits of the value's type: the SWAR sequence
+        // below then counts exactly the bits within the declared width.
         sink.put4(enc_bitfield(
             bitfield_base(AluBitfieldOP::BstrpickD),
             spilltmp_reg2(),
             rs,
-            31,
+            ty.bits() - 1,
             0,
         ));
     } else {
@@ -1028,22 +1024,11 @@ fn emit_popcnt(sink: &mut MachBuffer<Inst>, rd: Reg, rs: Reg, ty: Type) {
         spilltmp_reg2(),
         1,
     ));
-    sink.put4(enc_rrr(
-        alu_rrr_base(AluOPRRR::And),
-        rd,
-        rd,
-        spilltmp_reg(),
-    ));
-    sink.put4(enc_rrr(
-        alu_rrr_base(AluOPRRR::And),
-        spilltmp_reg(),
-        spilltmp_reg2(),
-        spilltmp_reg(),
-    ));
+    sink.put4(enc_rrr(alu_rrr_base(AluOPRRR::And), rd, rd, spilltmp_reg()));
     sink.put4(enc_rrr(
         alu_rrr_base(AluOPRRR::SubD),
         rd,
-        spilltmp_reg(),
+        spilltmp_reg2(),
         rd,
     ));
     // x = (x & 0x3333...) + ((x >> 2) & 0x3333...)
@@ -1060,12 +1045,7 @@ fn emit_popcnt(sink: &mut MachBuffer<Inst>, rd: Reg, rs: Reg, ty: Type) {
         spilltmp_reg2(),
         spilltmp_reg(),
     ));
-    sink.put4(enc_rrr(
-        alu_rrr_base(AluOPRRR::And),
-        rd,
-        rd,
-        spilltmp_reg(),
-    ));
+    sink.put4(enc_rrr(alu_rrr_base(AluOPRRR::And), rd, rd, spilltmp_reg()));
     sink.put4(enc_rrr(
         alu_rrr_base(AluOPRRR::AddD),
         rd,
@@ -1086,12 +1066,7 @@ fn emit_popcnt(sink: &mut MachBuffer<Inst>, rd: Reg, rs: Reg, ty: Type) {
         rd,
         spilltmp_reg2(),
     ));
-    sink.put4(enc_rrr(
-        alu_rrr_base(AluOPRRR::And),
-        rd,
-        rd,
-        spilltmp_reg(),
-    ));
+    sink.put4(enc_rrr(alu_rrr_base(AluOPRRR::And), rd, rd, spilltmp_reg()));
     // x = (x * 0x010101...) >> 56
     emit_load_imm(sink, writable_spilltmp_reg(), 0x0101_0101_0101_0101);
     sink.put4(enc_rrr(
@@ -1184,7 +1159,8 @@ fn return_call_emit_impl<T>(
         i64::from(state.frame_layout().tail_args_size - info.new_stack_arg_size);
     let sp_increment = sp_to_fp_offset + setup_area_size + incoming_args_diff;
     if sp_increment > 0 {
-        for inst in LoongArch64MachineDeps::gen_sp_reg_adjust(i32::try_from(sp_increment).unwrap()) {
+        for inst in LoongArch64MachineDeps::gen_sp_reg_adjust(i32::try_from(sp_increment).unwrap())
+        {
             inst.emit(sink, emit_info, state);
         }
     }
@@ -1193,7 +1169,6 @@ fn return_call_emit_impl<T>(
 /// Silence unused-import warnings for types only used in debug builds.
 #[allow(dead_code)]
 fn _unused(_: MemFlags) {}
-
 
 /// Scratch floating-point registers used by multi-instruction expansions.  They
 /// are caller-saved (per the LP64D ABI) and are excluded from register
@@ -1257,7 +1232,10 @@ fn emit_cvt_float_to_int(
     saturating: bool,
     trap: bool,
 ) {
-    assert!(!(saturating && trap), "conversion cannot be both saturating and trapping");
+    assert!(
+        !(saturating && trap),
+        "conversion cannot be both saturating and trapping"
+    );
     let (upper_32, upper_64) = match from {
         F32 => (0x4f00_0000u64, 0x5f00_0000u64), // 2^31, 2^63
         F64 => (0x41e0_0000_0000_0000, 0x43e0_0000_0000_0000),
@@ -1288,15 +1266,20 @@ fn emit_cvt_float_to_int(
     }
 
     if signed {
-        let min_bits = match (to, from) {
-            (I32, F32) => 0xcf00_0000,
-            (I32, F64) => 0xc1e0_0000_0000_0000,
-            (I64, F32) => 0xdf00_0000,
-            (I64, F64) => 0xc3e0_0000_0000_0000,
+        // Trap (or saturate) for values at or below `INT_MIN - 1`, i.e. the
+        // first representable float that truncates out of range.  Comparing
+        // against `INT_MIN` itself is wrong for f64-to-i32, where e.g.
+        // -2147483648.9 truncates to a valid -2147483648.
+        let min_out_bits = match (to, from) {
+            (I32, F32) => 0xcf00_0001,
+            (I32, F64) => 0xc1e0_0000_0020_0000,
+            (I64, F32) => 0xdf00_0001,
+            (I64, F64) => 0xc3e0_0000_0000_0001,
             _ => panic!(),
         };
-        emit_fconst(sink, from, min_bits, fscratch());
-        emit_fcmp(sink, from, FpuCond::Clt, rs, fscratch());
+        emit_fconst(sink, from, min_out_bits, fscratch());
+        // Condition: value <= (INT_MIN - 1) (or unordered).
+        emit_fcmp(sink, from, FpuCond::Cule, rs, fscratch());
         if saturating {
             emit_branch_fcc(sink, label_sat_min, true);
         } else {
@@ -1360,8 +1343,16 @@ fn emit_cvt_float_to_int(
         sink.bind_label(label_high, &mut state.ctrl_plane);
         // fsub f22, rs, threshold
         let (fsub, fmov, mov_high) = match from {
-            F32 => (fpu_rrr_base(FpuOPRRR::Fsub, F32), 0x0114_9400u32, 0x1400_0000u32),
-            F64 => (fpu_rrr_base(FpuOPRRR::Fsub, F64), 0x0114_9800u32, 0x1600_0000u32),
+            F32 => (
+                fpu_rrr_base(FpuOPRRR::Fsub, F32),
+                0x0114_9400u32,
+                0x1400_0000u32,
+            ),
+            F64 => (
+                fpu_rrr_base(FpuOPRRR::Fsub, F64),
+                0x0114_9800u32,
+                0x1600_0000u32,
+            ),
             _ => panic!(),
         };
         let _ = fmov;
@@ -1370,10 +1361,19 @@ fn emit_cvt_float_to_int(
         emit_ftint(sink, from, to, rd, fscratch2());
         match to {
             I32 => {
-                sink.put4(enc_ri20(alu_imm20_base(AluOPRRImm20::Lu12iW), spilltmp_reg(), 0x80000));
+                sink.put4(enc_ri20(
+                    alu_imm20_base(AluOPRRImm20::Lu12iW),
+                    spilltmp_reg(),
+                    0x80000,
+                ));
             }
             I64 => {
-                sink.put4(enc_rrr(alu_rrr_base(AluOPRRR::Or), spilltmp_reg(), zero_reg(), zero_reg()));
+                sink.put4(enc_rrr(
+                    alu_rrr_base(AluOPRRR::Or),
+                    spilltmp_reg(),
+                    zero_reg(),
+                    zero_reg(),
+                ));
                 sink.put4(enc_rri12(
                     alu_rri12_base(AluOPRRI::Lu52iD),
                     spilltmp_reg(),
@@ -1383,12 +1383,7 @@ fn emit_cvt_float_to_int(
             }
             _ => panic!(),
         }
-        sink.put4(enc_rrr(
-            alu_rrr_base(AluOPRRR::Or),
-            rd,
-            rd,
-            spilltmp_reg(),
-        ));
+        sink.put4(enc_rrr(alu_rrr_base(AluOPRRR::Or), rd, rd, spilltmp_reg()));
         let _ = mov_high;
         emit_b(sink, label_done);
     }
@@ -1396,69 +1391,25 @@ fn emit_cvt_float_to_int(
     // Stubs.
     sink.bind_label(label_sat_min, &mut state.ctrl_plane);
     if signed {
-        // INT_MIN
-        match to {
-            I32 => {
-                sink.put4(enc_ri20(alu_imm20_base(AluOPRRImm20::Lu12iW), rd, 0x80000));
-            }
-            I64 => {
-                sink.put4(enc_rrr(
-                    alu_rrr_base(AluOPRRR::Or),
-                    rd,
-                    zero_reg(),
-                    zero_reg(),
-                ));
-                sink.put4(enc_rri12(
-                    alu_rri12_base(AluOPRRI::Lu52iD),
-                    rd,
-                    rd,
-                    0x800,
-                ));
-            }
+        let bits = match to {
+            I32 => 0xffff_ffff_8000_0000, // INT32_MIN, sign-extended
+            I64 => 0x8000_0000_0000_0000, // INT64_MIN
             _ => panic!(),
-        }
+        };
+        emit_load_imm(sink, Writable::from_reg(rd), bits);
         emit_b(sink, label_done);
     }
 
     sink.bind_label(label_sat_max, &mut state.ctrl_plane);
     if signed {
-        // INT_MAX
-        match to {
-            I32 => {
-                sink.put4(enc_ri20(alu_imm20_base(AluOPRRImm20::Lu12iW), rd, 0x7ffff));
-                sink.put4(enc_rri12(
-                    alu_rri12_base(AluOPRRI::Ori),
-                    rd,
-                    rd,
-                    0xfff,
-                ));
-            }
-            I64 => {
-                sink.put4(enc_ri20(
-                    alu_imm20_base(AluOPRRImm20::Lu12iW),
-                    rd,
-                    0x7ffff,
-                ));
-                sink.put4(enc_rri12(alu_rri12_base(AluOPRRI::Ori), rd, rd, 0xfff));
-                sink.put4(enc_ri20(alu_imm20_base(AluOPRRImm20::Lu32iD), rd, 0x7ffff));
-                sink.put4(enc_rri12(
-                    alu_rri12_base(AluOPRRI::Lu52iD),
-                    rd,
-                    rd,
-                    0x7ff,
-                ));
-            }
+        let bits = match to {
+            I32 => 0x7fff_ffff,
+            I64 => 0x7fff_ffff_ffff_ffff,
             _ => panic!(),
-        }
+        };
+        emit_load_imm(sink, Writable::from_reg(rd), bits);
     } else {
-        // All ones.
-        emit_load_imm(sink, writable_spilltmp_reg(), u64::MAX);
-        sink.put4(enc_rrr(
-            alu_rrr_base(AluOPRRR::Or),
-            rd,
-            spilltmp_reg(),
-            zero_reg(),
-        ));
+        emit_load_imm(sink, Writable::from_reg(rd), u64::MAX);
     }
     emit_b(sink, label_done);
 

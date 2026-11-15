@@ -1,0 +1,86 @@
+test compile
+target loongarch64
+
+function %fadd_f32(f32, f32) -> f32 {
+block0(v0: f32, v1: f32):
+  v2 = fadd v0, v1
+  return v2
+}
+; check: Fadd.f32 $$f0,$$f0,$$f1
+
+function %fdiv_f64(f64, f64) -> f64 {
+block0(v0: f64, v1: f64):
+  v2 = fdiv v0, v1
+  return v2
+}
+; check: Fdiv.f64 $$f0,$$f0,$$f1
+
+function %fsqrt_f64(f64) -> f64 {
+block0(v0: f64):
+  v1 = sqrt v0
+  return v1
+}
+; check: Fsqrt.f64 $$f0,$$f0
+
+function %fma_f64(f64, f64, f64) -> f64 {
+block0(v0: f64, v1: f64, v2: f64):
+  v3 = fma v0, v1, v2
+  return v3
+}
+; check: Fmadd.f64 $$f0,$$f0,$$f1,$$f2
+
+function %fmin_f32(f32, f32) -> f32 {
+block0(v0: f32, v1: f32):
+  v2 = fmin v0, v1
+  return v2
+}
+; check: fmin.f32 $$f0,$$f0,$$f1
+
+function %fneg_f32(f32) -> f32 {
+block0(v0: f32):
+  v1 = fneg v0
+  return v1
+}
+; check: Fneg.f32 $$f0,$$f0
+
+function %fcopysign_f64(f64, f64) -> f64 {
+block0(v0: f64, v1: f64):
+  v2 = fcopysign v0, v1
+  return v2
+}
+; check: Fcopysign.f64 $$f0,$$f0,$$f1
+
+function %fpromote(f32) -> f64 {
+block0(v0: f32):
+  v1 = fpromote.f64 v0
+  return v1
+}
+; check: FcvtDS.f32 $$f0,$$f0
+
+function %fcvt_from_sint_i32(i32) -> f64 {
+block0(v0: i32):
+  v1 = fcvt_from_sint.f64 v0
+  return v1
+}
+; check: cvt.si32.f64 $$f0,$$a0
+
+function %fcvt_from_uint_i64(i64) -> f32 {
+block0(v0: i64):
+  v1 = fcvt_from_uint.f32 v0
+  return v1
+}
+; check: cvt.ui64.f32 $$f0,$$a0
+
+function %fcvt_to_sint_i32(f64) -> i32 {
+block0(v0: f64):
+  v1 = fcvt_to_sint.i32 v0
+  return v1
+}
+; check: cvt.s.i32 $$a0,$$f0
+
+function %fcvt_to_uint_sat_i64(f64) -> i64 {
+block0(v0: f64):
+  v1 = fcvt_to_uint_sat.i64 v0
+  return v1
+}
+; check: cvt.usat.i64 $$a0,$$f0

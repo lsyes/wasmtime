@@ -551,10 +551,7 @@ impl ABIMachineSpec for LoongArch64MachineDeps {
         }
     }
 
-    fn get_machine_env(
-        _flags: &settings::Flags,
-        _call_conv: isa::CallConv,
-    ) -> &MachineEnv {
+    fn get_machine_env(_flags: &settings::Flags, _call_conv: isa::CallConv) -> &MachineEnv {
         static MACHINE_ENV: MachineEnv = create_reg_environment();
         &MACHINE_ENV
     }
@@ -673,10 +670,7 @@ impl LoongArch64MachineDeps {
         guard_size: u32,
         probe_count: u32,
     ) {
-        insts.push(Inst::load_constant_u64(
-            tmp,
-            (-(guard_size as i64)) as u64,
-        ));
+        insts.push(Inst::load_constant_u64(tmp, (-(guard_size as i64)) as u64));
 
         for _ in 0..probe_count {
             insts.push(Inst::AluRRR {

@@ -12,6 +12,7 @@ target pulley32be
 target pulley64
 target pulley64be
 
+target loongarch64
 function %bswap_i16(i16) -> i16 {
 block0(v0: i16):
     v1 = bswap v0

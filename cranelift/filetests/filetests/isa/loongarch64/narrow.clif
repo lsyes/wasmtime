@@ -1,0 +1,115 @@
+test run
+target loongarch64
+
+function %clz8(i8) -> i8 {
+block0(v0: i8):
+  v1 = clz v0
+  return v1
+}
+; run: %clz8(0) == 8
+; run: %clz8(1) == 7
+; run: %clz8(-1) == 0
+
+function %clz16(i16) -> i16 {
+block0(v0: i16):
+  v1 = clz v0
+  return v1
+}
+; run: %clz16(0) == 16
+; run: %clz16(0x00ff) == 8
+; run: %clz16(0x8000) == 0
+
+function %ctz8(i8) -> i8 {
+block0(v0: i8):
+  v1 = ctz v0
+  return v1
+}
+; run: %ctz8(0) == 8
+; run: %ctz8(0x80) == 7
+; run: %ctz8(-1) == 0
+
+function %ctz16(i16) -> i16 {
+block0(v0: i16):
+  v1 = ctz v0
+  return v1
+}
+; run: %ctz16(0) == 16
+; run: %ctz16(0x0100) == 8
+; run: %ctz16(0x8000) == 15
+
+function %popcnt8(i8) -> i8 {
+block0(v0: i8):
+  v1 = popcnt v0
+  return v1
+}
+; run: %popcnt8(-1) == 8
+; run: %popcnt8(0x80) == 1
+
+function %cls8(i8) -> i8 {
+block0(v0: i8):
+  v1 = cls v0
+  return v1
+}
+; run: %cls8(0) == 7
+; run: %cls8(1) == 6
+; run: %cls8(-1) == 7
+; run: %cls8(0x40) == 0
+; run: %cls8(-2) == 6
+
+function %rotl8(i8, i8) -> i8 {
+block0(v0: i8, v1: i8):
+  v2 = rotl v0, v1
+  return v2
+}
+; run: %rotl8(0xe0, 0) == 0xe0
+; run: %rotl8(0xe0, 1) == 0xc1
+; run: %rotl8(0xe0, 4) == 0x0e
+; run: %rotl8(0xe0, 8) == 0xe0
+
+function %ishl16(i16, i16) -> i16 {
+block0(v0: i16, v1: i16):
+  v2 = ishl v0, v1
+  return v2
+}
+; run: %ishl16(4, 16) == 4
+; run: %ishl16(4, 17) == 8
+
+function %ushr16(i16, i16) -> i16 {
+block0(v0: i16, v1: i16):
+  v2 = ushr v0, v1
+  return v2
+}
+; run: %ushr16(-1, 1) == 0x7fff
+; run: %ushr16(-19, 3) == 0x1ffd
+
+function %sdiv16(i16, i16) -> i16 {
+block0(v0: i16, v1: i16):
+  v2 = sdiv v0, v1
+  return v2
+}
+; run: %sdiv16(-1, -2) == 0
+; run: %sdiv16(0xfffe, 2) == -1
+
+function %udiv16(i16, i16) -> i16 {
+block0(v0: i16, v1: i16):
+  v2 = udiv v0, v1
+  return v2
+}
+; run: %udiv16(-19, 7) == 0x248f
+; run: %udiv16(-1, 2) == 0x7fff
+
+function %overflow16(i16, i16) -> i8, i16 {
+block0(v0: i16, v1: i16):
+  v2, v3 = uadd_overflow v0, v1
+  return v3, v2
+}
+; run: %overflow16(1, 2) == [0, 3]
+; run: %overflow16(-1, 1) == [1, 0]
+
+function %sadd16(i16, i16) -> i8 {
+block0(v0: i16, v1: i16):
+  v2, v3 = sadd_overflow v0, v1
+  return v3
+}
+; run: %sadd16(32767, 1) == 1
+; run: %sadd16(1, 2) == 0

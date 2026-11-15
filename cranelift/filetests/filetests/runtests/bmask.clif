@@ -10,6 +10,7 @@ target pulley32be
 target pulley64
 target pulley64be
 
+target loongarch64
 function %bmask_i64_i64(i64) -> i64 {
 block0(v0: i64):
   v1 = bmask.i64 v0

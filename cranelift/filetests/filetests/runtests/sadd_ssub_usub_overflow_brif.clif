@@ -6,6 +6,7 @@ target x86_64
 ;; `sadd_overflow` and `ssub_overflow` where the flags output is consumed
 ;; by a `brif` instead of being materialized as a bool.
 
+target loongarch64
 function %usubof_brif_i64(i64, i64) -> i64, i8 {
 block0(v0: i64, v1: i64):
   v2, v3 = usub_overflow v0, v1

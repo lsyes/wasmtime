@@ -11,6 +11,7 @@ target pulley64be
 ;; in the wider type -- a backend that skips the extend because its comparison
 ;; already wrote the whole register must leave no other bits set.
 
+target loongarch64
 function %uext_icmp_eq_32(i32, i32) -> i32 {
 block0(v0: i32, v1: i32):
     v2 = icmp eq v0, v1

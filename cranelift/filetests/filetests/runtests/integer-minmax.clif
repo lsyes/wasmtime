@@ -14,6 +14,7 @@ target pulley64be
 
 
 ; sort three signed i8s with smin and smax only
+target loongarch64
 function %isort3(i8, i8, i8) -> i8, i8, i8 {
 block0(v0: i8, v1: i8, v2: i8):
     v3 = smin.i8 v0, v1

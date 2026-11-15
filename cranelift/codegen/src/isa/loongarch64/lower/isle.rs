@@ -10,12 +10,12 @@ use crate::machinst::Reg;
 use crate::machinst::{CallInfo, MachInst, isle::*};
 use crate::machinst::{VCodeConstant, VCodeConstantData};
 use crate::{
+    ir::immediates::Offset32,
     ir::{
-        BlockCall, ExternalName, Inst, InstructionData, MemFlagsData,
-        Opcode, StackSlot, TrapCode, Value, ValueList, immediates::*, types::*,
+        BlockCall, ExternalName, Inst, InstructionData, MemFlagsData, Opcode, StackSlot, TrapCode,
+        Value, ValueList, immediates::*, types::*,
     },
     isa::loongarch64::inst::*,
-    ir::immediates::Offset32,
     machinst::{ArgPair, CallArgList, CallRetList, InstOutput},
 };
 use alloc::boxed::Box;
@@ -28,7 +28,6 @@ type BoxCallIndInfo = Box<CallInfo<Reg>>;
 type BoxReturnCallInfo = Box<ReturnCallInfo<ExternalName>>;
 type BoxReturnCallIndInfo = Box<ReturnCallInfo<Reg>>;
 type BoxExternalName = Box<ExternalName>;
-type VecMachLabel = Vec<MachLabel>;
 type BoxedSliceArgPair = Box<[ArgPair]>;
 
 pub(crate) struct LoongArch64IsleContext<'a, 'b, I, B>
@@ -225,6 +224,10 @@ impl generated_code::Context for LoongArch64IsleContext<'_, '_, MInst, LoongArch
 
     fn shift_imm_from_i64(&mut self, n: i64) -> Option<u8> {
         Some(((n as u64) & 63) as u8)
+    }
+
+    fn narrow_shift_imm(&mut self, ty: Type, n: i64) -> Option<u8> {
+        Some(((n as u64) & (u64::from(ty.bits()) - 1)) as u8)
     }
 
     fn int_compare(&mut self, kind: &IntCC, rs1: Reg, rs2: Reg) -> IntegerCompare {

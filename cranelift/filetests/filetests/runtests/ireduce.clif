@@ -10,6 +10,7 @@ target pulley32be
 target pulley64
 target pulley64be
 
+target loongarch64
 function %ireduce_i16_i8(i16) -> i8 {
 block0(v0: i16):
   v1 = ireduce.i8 v0

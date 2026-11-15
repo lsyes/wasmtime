@@ -389,9 +389,7 @@ impl CompiledBlob {
                     let at = at as *mut u32;
                     unsafe {
                         modify_inst32(at, |inst| {
-                            (inst & 0xfc00_0000)
-                                | ((val & 0xffff) << 10)
-                                | ((val >> 16) & 0x3ff)
+                            (inst & 0xfc00_0000) | ((val & 0xffff) << 10) | ((val >> 16) & 0x3ff)
                         });
                     }
                 }
@@ -402,9 +400,7 @@ impl CompiledBlob {
                     let val = (diff as u32) & 0xffff;
                     let at = at as *mut u32;
                     unsafe {
-                        modify_inst32(at, |inst| {
-                            (inst & !(0xffff << 10)) | (val << 10)
-                        });
+                        modify_inst32(at, |inst| (inst & !(0xffff << 10)) | (val << 10));
                     }
                 }
                 Reloc::LArchBranch21 => {
@@ -422,6 +418,8 @@ impl CompiledBlob {
                     }
                 }
                 Reloc::LArchPcalaHi20 => {
+                    // The `pcaddu12i` computes `pc + (si20 << 12)`, where
+                    // `pc` is the address of the instruction itself.
                     let what = relocation_target_addr(name, addend);
                     let pcrel = i32::try_from((what as isize) - (at as isize)).unwrap();
                     let hi = ((pcrel.wrapping_add(0x800) >> 12) as u32) & 0xfffff;
@@ -431,10 +429,12 @@ impl CompiledBlob {
                     }
                 }
                 Reloc::LArchPcalaLo12 => {
-                    // The low 12 bits are the absolute low bits of the symbol,
-                    // matching the linker's R_LARCH_PCALA_LO12 semantics.
+                    // This relocation applies to the `addi.d` that follows the
+                    // `pcaddu12i`; the low 12 bits are relative to the address
+                    // of the `pcaddu12i` (which is four bytes before `at`).
                     let what = relocation_target_addr(name, addend);
-                    let lo = (what as u32) & 0xfff;
+                    let pcrel = (what as isize) - (at as isize) + 4;
+                    let lo = (pcrel as u32) & 0xfff;
                     let at = at as *mut u32;
                     unsafe {
                         modify_inst32(at, |inst| (inst & !(0xfff << 10)) | (lo << 10));

@@ -14,6 +14,7 @@ target pulley64be
 
 ;;;; Tail-Recursive Loop ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+target loongarch64
 function %loop(i64, i64) -> i8 tail {
     fn0 = colocated %loop(i64, i64) -> i8 tail
 

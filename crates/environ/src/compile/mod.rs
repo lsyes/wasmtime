@@ -349,10 +349,7 @@ pub trait Compiler: Send + Sync {
             Aarch64(_) => (Architecture::Aarch64, object::elf::FileFlags(0)),
             S390x => (Architecture::S390x, object::elf::FileFlags(0)),
             Riscv64(_) => (Architecture::Riscv64, object::elf::FileFlags(0)),
-            LoongArch64 => (
-                Architecture::LoongArch64,
-                object::elf::EF_LARCH_OBJABI_V1,
-            ),
+            LoongArch64 => (Architecture::LoongArch64, object::elf::EF_LARCH_OBJABI_V1),
             // XXX: the `object` crate won't successfully build an object
             // with relocations and such if it doesn't know the
             // architecture, so just pretend we are riscv64. Yolo!

@@ -29,6 +29,7 @@ target pulley64be
 
 ;;;; basic uextend
 
+target loongarch64
 function %uextend8_16(i8) -> i16 {
 block0(v0: i8):
     v1 = uextend.i16 v0

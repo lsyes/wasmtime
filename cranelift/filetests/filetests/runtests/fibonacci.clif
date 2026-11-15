@@ -9,6 +9,7 @@ target riscv64
 target riscv64 has_c has_zcb
 
 ; A non-recursive fibonacci implementation.
+target loongarch64
 function %fibonacci(i32) -> i32 {
 block0(v0: i32):
     v21 = iconst.i32 2

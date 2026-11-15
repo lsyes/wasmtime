@@ -124,6 +124,17 @@
       (rs1 Reg)
       (rs2 Reg))
 
+    ;; WebAssembly `min`/`max`: like `Fmin`/`Fmax`, but NaN-propagating as
+    ;; required by CLIF/wasm semantics.  The base ISA's `fmin`/`fmax` return
+    ;; the non-NaN operand when one input is NaN, so this expands to a couple
+    ;; of NaN checks plus the native instruction.
+    (FminMax
+      (ty Type)
+      (is_min bool)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg))
+
     ;; A load.
     (Load
       (rd WritableReg)
@@ -305,7 +316,7 @@
 (type AluOPRRI (enum
   (AddiD) (AddiW)
   (Andi) (Ori) (Xori)
-  (Slti)
+  (Slti) (Sltui)
   (Lu52iD)
 ))
 
@@ -689,6 +700,13 @@
         (_ Unit (emit (MInst.FpuSelect ty dst cond x y))))
     (writable_reg_to_reg dst)))
 
+;; NaN-propagating floating-point minimum/maximum.
+(decl loa_fminmax (Type bool Reg Reg) Reg)
+(rule (loa_fminmax ty is_min x y)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.FminMax ty is_min dst x y))))
+    (writable_reg_to_reg dst)))
+
 ;;;; Trap and branch helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (decl gen_trapif (IntegerCompare TrapCode) InstOutput)
@@ -783,6 +801,9 @@
 
 (decl pure partial shift_imm_from_i64 (i64) u8)
 (extern constructor shift_imm_from_i64 shift_imm_from_i64)
+
+(decl pure partial narrow_shift_imm (Type i64) u8)
+(extern constructor narrow_shift_imm narrow_shift_imm)
 
 (decl cvt_float_to_int (WritableReg Reg Type Type bool bool bool) MInst)
 (rule (cvt_float_to_int rd rs from to signed saturating trap)

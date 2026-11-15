@@ -23,6 +23,7 @@ target pulley32be
 target pulley64
 target pulley64be
 
+target loongarch64
 function %ishl_i64_i64(i64, i64) -> i64 {
 block0(v0: i64, v1: i64):
     v2 = ishl.i64 v0, v1

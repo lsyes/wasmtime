@@ -66,34 +66,63 @@
 
 ;;;; Rules for `udiv`/`sdiv`/`urem`/`srem` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule 0 (lower (udiv (fits_in_32 (ty_int ty)) x y))
+;; Narrow integer division must operate on the zero/sign-extended value of the
+;; declared width; the raw register may contain unrelated high bits.
+
+(rule 0 (lower (udiv (fits_in_16 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.DivWu)
+    (zext x)
+    (nonzero_divisor (zext y)))))
+
+(rule 1 (lower (udiv $I32 x y))
   (value_reg (loa_alu_rrr (AluOPRRR.DivWu) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
 
-(rule 1 (lower (udiv $I64 x y))
+(rule 2 (lower (udiv $I64 x y))
   (value_reg (loa_alu_rrr (AluOPRRR.DivDu) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
 
-(rule 0 (lower (sdiv (fits_in_32 (ty_int ty)) x y))
+(rule 0 (lower (sdiv (fits_in_16 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.DivW)
+    (sext x)
+    ;; Canonicalize to a sign-extended 64-bit value: the overflow check below
+    ;; compares against the sign-extended `INT_MIN` for `ty`.
+    (safe_sdiv_divisor ty (sext x) (sext y)))))
+
+(rule 1 (lower (sdiv $I32 x y))
   (value_reg (loa_alu_rrr
     (AluOPRRR.DivW)
     (put_in_reg x)
-    (safe_sdiv_divisor ty (put_in_reg x) (put_in_reg y)))))
+    (safe_sdiv_divisor $I32 (sext x) (sext y)))))
 
-(rule 1 (lower (sdiv $I64 x y))
+(rule 2 (lower (sdiv $I64 x y))
   (value_reg (loa_alu_rrr
     (AluOPRRR.DivD)
     (put_in_reg x)
     (safe_sdiv_divisor $I64 (put_in_reg x) (put_in_reg y)))))
 
-(rule 0 (lower (urem (fits_in_32 (ty_int ty)) x y))
+(rule 0 (lower (urem (fits_in_16 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.ModWu)
+    (zext x)
+    (nonzero_divisor (zext y)))))
+
+(rule 1 (lower (urem $I32 x y))
   (value_reg (loa_alu_rrr (AluOPRRR.ModWu) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
 
-(rule 1 (lower (urem $I64 x y))
+(rule 2 (lower (urem $I64 x y))
   (value_reg (loa_alu_rrr (AluOPRRR.ModDu) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
 
-(rule 0 (lower (srem (fits_in_32 (ty_int ty)) x y))
-  (value_reg (loa_alu_rrr (AluOPRRR.ModW) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
+(rule 0 (lower (srem (fits_in_16 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.ModW)
+    (sext x)
+    (nonzero_divisor (sext y)))))
 
-(rule 1 (lower (srem $I64 x y))
+(rule 1 (lower (srem $I32 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.ModW) (sext x) (nonzero_divisor (sext y)))))
+
+(rule 2 (lower (srem $I64 x y))
   (value_reg (loa_alu_rrr (AluOPRRR.ModD) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
 
 ;; Traps if the divisor is zero, otherwise returns the divisor.
@@ -114,11 +143,11 @@
                                     (u32_wrapping_sub (ty_bits ty) 1))))
         (neg1 Reg (loa_iconst $I64 0xffffffffffffffff))
         (x_is_min Reg (loa_alu_rri12
-          (AluOPRRI.Slti)
+          (AluOPRRI.Sltui)
           (loa_alu_rrr (AluOPRRR.Xor) x min)
           (imm12 1)))
         (y_is_neg1 Reg (loa_alu_rri12
-          (AluOPRRI.Slti)
+          (AluOPRRI.Sltui)
           (loa_alu_rrr (AluOPRRR.Xor) y neg1)
           (imm12 1)))
         (ovf Reg (loa_alu_rrr (AluOPRRR.And) x_is_min y_is_neg1))
@@ -171,78 +200,192 @@
 (rule (lower (bnot (fits_in_64 (ty_int ty)) x))
   (value_reg (loa_alu_rrr (AluOPRRR.Nor) (put_in_reg x) (zero_reg))))
 
+
+;;;; Integer type-width helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Width of an integer type as an immediate (used for masks and comparisons).
+(decl ty_bits_imm12 (Type) Imm12)
+(rule (ty_bits_imm12 $I8) (imm12 8))
+(rule (ty_bits_imm12 $I16) (imm12 16))
+(rule (ty_bits_imm12 $I32) (imm12 32))
+(rule (ty_bits_imm12 $I64) (imm12 64))
+
+;; `ty_bits - 1`, used to mask shift/rotate counts for narrow types.
+(decl bits_minus_1_imm (Type) Imm12)
+(rule (bits_minus_1_imm $I8) (imm12 7))
+(rule (bits_minus_1_imm $I16) (imm12 15))
+(rule (bits_minus_1_imm $I32) (imm12 31))
+(rule (bits_minus_1_imm $I64) (imm12 63))
+
+;; Shift and rotate amounts may have a different (even i128) type than the
+;; value; only their low register participates in the operation.
+(decl shift_amount (Value) Reg)
+(rule (shift_amount v) (value_regs_get (put_in_regs v) 0))
+
+;; Mask a shift/rotate amount to the width of `ty`.
+(decl mask_shift_amount (Type Reg) Reg)
+(rule (mask_shift_amount ty r)
+  (loa_alu_rri12 (AluOPRRI.Andi) r (bits_minus_1_imm ty)))
+
+;; Rotate a narrow (i8/i16) value within its own width.  The hardware rotate
+;; instructions always rotate the full 32/64-bit register, so narrow rotates
+;; are synthesized from shifts.  `amt` must already be masked to `[0, bits)`.
+(decl rotl_narrow (Type Reg Reg) Reg)
+(rule (rotl_narrow ty x amt)
+  (let ((z Reg (loa_extend x ty $I64 false))
+        (k Reg (loa_alu_rri12 (AluOPRRI.Andi) amt (bits_minus_1_imm ty)))
+        (negk Reg (loa_alu_rrr (AluOPRRR.SubD) (zero_reg) k))
+        (other Reg (loa_alu_rri12 (AluOPRRI.Andi) negk (bits_minus_1_imm ty)))
+        (hi Reg (loa_alu_rrr (AluOPRRR.SllD) z k))
+        (lo Reg (loa_alu_rrr (AluOPRRR.SrlD) z other))
+        (or Reg (loa_alu_rrr (AluOPRRR.Or) hi lo)))
+    ;; Truncate back to the value's width (a 16-bit mask does not fit in an
+    ;; `andi` immediate).
+    (loa_extend or ty $I64 false)))
+
+(decl rotr_narrow (Type Reg Reg) Reg)
+(rule (rotr_narrow ty x amt)
+  (let ((z Reg (loa_extend x ty $I64 false))
+        (k Reg (loa_alu_rri12 (AluOPRRI.Andi) amt (bits_minus_1_imm ty)))
+        (negk Reg (loa_alu_rrr (AluOPRRR.SubD) (zero_reg) k))
+        (other Reg (loa_alu_rri12 (AluOPRRI.Andi) negk (bits_minus_1_imm ty)))
+        (lo Reg (loa_alu_rrr (AluOPRRR.SrlD) z k))
+        (hi Reg (loa_alu_rrr (AluOPRRR.SllD) z other))
+        (or Reg (loa_alu_rrr (AluOPRRR.Or) hi lo)))
+    ;; Truncate back to the value's width (a 16-bit mask does not fit in an
+    ;; `andi` immediate).
+    (loa_extend or ty $I64 false)))
+
 ;;;; Rules for `rotl`/`rotr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule 0 (lower (rotr (fits_in_32 (ty_int ty)) x y))
-  (value_reg (loa_alu_rrr (AluOPRRR.RotrW) (put_in_reg x) (put_in_reg y))))
+(rule 0 (lower (rotr (fits_in_16 (ty_int ty)) x y))
+  (value_reg (rotr_narrow ty (put_in_reg x) (shift_amount y))))
 
-(rule 1 (lower (rotr $I64 x y))
-  (value_reg (loa_alu_rrr (AluOPRRR.RotrD) (put_in_reg x) (put_in_reg y))))
+(rule 1 (lower (rotr $I32 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.RotrW) (put_in_reg x) (shift_amount y))))
 
-(rule 0 (lower (rotl (fits_in_32 (ty_int ty)) x y))
-  (let ((neg Reg (loa_alu_rrr (AluOPRRR.SubW) (zero_reg) (put_in_reg y))))
+(rule 2 (lower (rotr $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.RotrD) (put_in_reg x) (shift_amount y))))
+
+(rule 0 (lower (rotl (fits_in_16 (ty_int ty)) x y))
+  (value_reg (rotl_narrow ty (put_in_reg x) (shift_amount y))))
+
+(rule 1 (lower (rotl $I32 x y))
+  (let ((neg Reg (loa_alu_rrr (AluOPRRR.SubW) (zero_reg) (shift_amount y))))
     (value_reg (loa_alu_rrr (AluOPRRR.RotrW) (put_in_reg x) neg))))
 
-(rule 1 (lower (rotl $I64 x y))
-  (let ((neg Reg (loa_alu_rrr (AluOPRRR.SubW) (zero_reg) (put_in_reg y))))
+(rule 2 (lower (rotl $I64 x y))
+  (let ((neg Reg (loa_alu_rrr (AluOPRRR.SubW) (zero_reg) (shift_amount y))))
     (value_reg (loa_alu_rrr (AluOPRRR.RotrD) (put_in_reg x) neg))))
 
 ;;;; Rules for `ishl`/`ushr`/`sshr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule 0 (lower (ishl (fits_in_32 (ty_int ty)) x y))
-  (value_reg (loa_alu_rrr (AluOPRRR.SllW) (put_in_reg x) (put_in_reg y))))
+;; Narrow shifts operate on the value zero/sign-extended to its own width and
+;; mask the shift amount modulo that width, just like the wider forms do.
 
-(rule 1 (lower (ishl $I64 x y))
-  (value_reg (loa_alu_rrr (AluOPRRR.SllD) (put_in_reg x) (put_in_reg y))))
+(rule 0 (lower (ishl (fits_in_16 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.SllW)
+    (zext x)
+    (mask_shift_amount ty (shift_amount y)))))
 
-(rule 2 (lower (ishl (fits_in_32 (ty_int ty)) x (i64_from_iconst n)))
+(rule 1 (lower (ishl $I32 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SllW) (put_in_reg x) (shift_amount y))))
+
+(rule 2 (lower (ishl $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SllD) (put_in_reg x) (shift_amount y))))
+
+(rule 3 (lower (ishl (fits_in_16 (ty_int ty)) x (i64_from_iconst n)))
+  (if-let shamt (narrow_shift_imm ty n))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SlliW) (zext x) shamt)))
+
+(rule 4 (lower (ishl $I32 x (i64_from_iconst n)))
   (if-let shamt (shift_imm_from_i64 n))
   (value_reg (loa_alu_rrshift (AluOPRRShift.SlliW) (put_in_reg x) shamt)))
 
-(rule 3 (lower (ishl $I64 x (i64_from_iconst n)))
+(rule 5 (lower (ishl $I64 x (i64_from_iconst n)))
   (if-let shamt (shift_imm_from_i64 n))
   (value_reg (loa_alu_rrshift (AluOPRRShift.SlliD) (put_in_reg x) shamt)))
 
-(rule 0 (lower (ushr (fits_in_32 (ty_int ty)) x y))
-  (value_reg (loa_alu_rrr (AluOPRRR.SrlW) (put_in_reg x) (put_in_reg y))))
+(rule 0 (lower (ushr (fits_in_16 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.SrlW)
+    (zext x)
+    (mask_shift_amount ty (shift_amount y)))))
 
-(rule 1 (lower (ushr $I64 x y))
-  (value_reg (loa_alu_rrr (AluOPRRR.SrlD) (put_in_reg x) (put_in_reg y))))
+(rule 1 (lower (ushr $I32 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SrlW) (put_in_reg x) (shift_amount y))))
 
-(rule 2 (lower (ushr (fits_in_32 (ty_int ty)) x (i64_from_iconst n)))
+(rule 2 (lower (ushr $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SrlD) (put_in_reg x) (shift_amount y))))
+
+(rule 3 (lower (ushr (fits_in_16 (ty_int ty)) x (i64_from_iconst n)))
+  (if-let shamt (narrow_shift_imm ty n))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SrliW) (zext x) shamt)))
+
+(rule 4 (lower (ushr $I32 x (i64_from_iconst n)))
   (if-let shamt (shift_imm_from_i64 n))
   (value_reg (loa_alu_rrshift (AluOPRRShift.SrliW) (put_in_reg x) shamt)))
 
-(rule 3 (lower (ushr $I64 x (i64_from_iconst n)))
+(rule 5 (lower (ushr $I64 x (i64_from_iconst n)))
   (if-let shamt (shift_imm_from_i64 n))
   (value_reg (loa_alu_rrshift (AluOPRRShift.SrliD) (put_in_reg x) shamt)))
 
-(rule 0 (lower (sshr (fits_in_32 (ty_int ty)) x y))
-  (value_reg (loa_alu_rrr (AluOPRRR.SraW) (put_in_reg x) (put_in_reg y))))
+(rule 0 (lower (sshr (fits_in_16 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.SraW)
+    (put_in_reg x)
+    (mask_shift_amount ty (shift_amount y)))))
 
-(rule 1 (lower (sshr $I64 x y))
-  (value_reg (loa_alu_rrr (AluOPRRR.SraD) (put_in_reg x) (put_in_reg y))))
+(rule 1 (lower (sshr $I32 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SraW) (put_in_reg x) (shift_amount y))))
 
-(rule 2 (lower (sshr (fits_in_32 (ty_int ty)) x (i64_from_iconst n)))
+(rule 2 (lower (sshr $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SraD) (put_in_reg x) (shift_amount y))))
+
+(rule 3 (lower (sshr (fits_in_16 (ty_int ty)) x (i64_from_iconst n)))
+  (if-let shamt (narrow_shift_imm ty n))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SraiW) (put_in_reg x) shamt)))
+
+(rule 4 (lower (sshr $I32 x (i64_from_iconst n)))
   (if-let shamt (shift_imm_from_i64 n))
   (value_reg (loa_alu_rrshift (AluOPRRShift.SraiW) (put_in_reg x) shamt)))
 
-(rule 3 (lower (sshr $I64 x (i64_from_iconst n)))
+(rule 5 (lower (sshr $I64 x (i64_from_iconst n)))
   (if-let shamt (shift_imm_from_i64 n))
   (value_reg (loa_alu_rrshift (AluOPRRShift.SraiD) (put_in_reg x) shamt)))
 
 ;;;; Rules for `clz`/`ctz`/`cls` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule 0 (lower (clz (fits_in_32 (ty_int ty)) x))
+;; `clz.w`/`ctz.w` count in 32 bits; narrow types count within their own width.
+;; For `clz` zero-extension turns the leading sign bits into leading zeros, so
+;; subtracting `32 - bits` yields the narrow count (and is still correct for an
+;; all-zero input).  For `ctz` the zero input needs to be clamped to the width.
+
+(decl clz_adjust (Type) Imm12)
+(rule (clz_adjust $I8) (imm12 -24))
+(rule (clz_adjust $I16) (imm12 -16))
+
+(rule 0 (lower (clz (fits_in_16 (ty_int ty)) x))
+  (let ((c Reg (loa_unary (UnaryOP.ClzW) (zext x))))
+    (value_reg (loa_alu_rri12 (AluOPRRI.AddiD) c (clz_adjust ty)))))
+
+(rule 1 (lower (clz $I32 x))
   (value_reg (loa_unary (UnaryOP.ClzW) (put_in_reg x))))
 
-(rule 1 (lower (clz $I64 x))
+(rule 2 (lower (clz $I64 x))
   (value_reg (loa_unary (UnaryOP.ClzD) (put_in_reg x))))
 
-(rule 0 (lower (ctz (fits_in_32 (ty_int ty)) x))
+(rule 0 (lower (ctz (fits_in_16 (ty_int ty)) x))
+  (let ((c Reg (loa_unary (UnaryOP.CtzW) (zext x)))
+        (bits Reg (loa_alu_rri12 (AluOPRRI.AddiD) (zero_reg) (ty_bits_imm12 ty)))
+        (in_range Reg (loa_alu_rri12 (AluOPRRI.Sltui) c (ty_bits_imm12 ty))))
+    (value_reg (loa_select in_range c bits))))
+
+(rule 1 (lower (ctz $I32 x))
   (value_reg (loa_unary (UnaryOP.CtzW) (put_in_reg x))))
 
-(rule 1 (lower (ctz $I64 x))
+(rule 2 (lower (ctz $I64 x))
   (value_reg (loa_unary (UnaryOP.CtzD) (put_in_reg x))))
 
 (rule (lower (cls (fits_in_64 (ty_int ty)) x))
@@ -287,10 +430,18 @@
 ;;;; Rules for `bitrev` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule 0 (lower (bitrev $I8 x))
-  (value_reg (loa_extend (loa_unary (UnaryOP.BitrevW) (put_in_reg x)) $I32 $I64 false)))
+  ;; `bitrev.w` reverses all 32 bits; shift the reversed low byte down into
+  ;; place.  The value's upper bits are irrelevant for the low 8 bits.
+  (value_reg (loa_alu_rrshift
+    (AluOPRRShift.SrliW)
+    (loa_unary (UnaryOP.BitrevW) (put_in_reg x))
+    24)))
 
 (rule 0 (lower (bitrev $I16 x))
-  (value_reg (loa_extend (loa_unary (UnaryOP.BitrevW) (put_in_reg x)) $I32 $I64 false)))
+  (value_reg (loa_alu_rrshift
+    (AluOPRRShift.SrliW)
+    (loa_unary (UnaryOP.BitrevW) (put_in_reg x))
+    16)))
 
 (rule 0 (lower (bitrev $I32 x))
   (value_reg (loa_extend (loa_unary (UnaryOP.BitrevW) (put_in_reg x)) $I32 $I64 true)))
@@ -300,20 +451,14 @@
 
 ;;;; Rules for `bmask` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; `bmask` maps zero to zero and any non-zero value to an all-ones mask.
+;; The operand is a "truthy" value and may be narrower than the result type, so
+;; test its zero-extended value (the high bits of a register are not
+;; significant for narrow types).
 (rule (lower (bmask (fits_in_64 (ty_int ty)) x))
-  (let ((one Reg (loa_iconst $I64 1))
-        (shamt Reg (loa_alu_rri12
-          (AluOPRRI.Andi)
-          (put_in_reg x)
-          (imm12_mask ty)))
-        (shifted Reg (loa_alu_rrr (AluOPRRR.SllD) one shamt)))
-    (value_reg (loa_alu_rri12 (AluOPRRI.AddiD) shifted (imm12 -1)))))
-
-(decl imm12_mask (Type) Imm12)
-(rule (imm12_mask $I8) (imm12 7))
-(rule (imm12_mask $I16) (imm12 15))
-(rule (imm12_mask $I32) (imm12 31))
-(rule (imm12_mask $I64) (imm12 63))
+  (let ((nz Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg) (zext x)))
+        (mask Reg (loa_alu_rrr (AluOPRRR.SubD) (zero_reg) nz)))
+    (value_reg mask)))
 
 ;;;; Rules for `select`/`bitselect`/`select_spectre_guard` ;;;;;;;;;;;;;;;;;;;;;
 
@@ -336,11 +481,25 @@
     (put_in_reg x)
     (put_in_reg y))))
 
-(rule (lower (bitselect (fits_in_64 (ty_int ty)) c x y))
+(rule 1 (lower (bitselect (fits_in_64 (ty_int ty)) c x y))
   (let ((mask Reg (put_in_reg c))
         (a Reg (loa_alu_rrr (AluOPRRR.And) (put_in_reg x) mask))
         (b Reg (loa_alu_rrr (AluOPRRR.Andn) (put_in_reg y) mask)))
     (value_reg (loa_alu_rrr (AluOPRRR.Or) a b))))
+
+;; There are no bitwise operations in the floating-point register file, so
+;; float bitselects are performed in GPRs after a bitcast.
+(rule 0 (lower (bitselect $F32 c x y))
+  (let ((mask Reg (loa_bitcast (put_in_reg c) $F32 $I32))
+        (a Reg (loa_alu_rrr (AluOPRRR.And) (loa_bitcast (put_in_reg x) $F32 $I32) mask))
+        (b Reg (loa_alu_rrr (AluOPRRR.Andn) (loa_bitcast (put_in_reg y) $F32 $I32) mask)))
+    (value_reg (loa_bitcast (loa_alu_rrr (AluOPRRR.Or) a b) $I32 $F32))))
+
+(rule 0 (lower (bitselect $F64 c x y))
+  (let ((mask Reg (loa_bitcast (put_in_reg c) $F64 $I64))
+        (a Reg (loa_alu_rrr (AluOPRRR.And) (loa_bitcast (put_in_reg x) $F64 $I64) mask))
+        (b Reg (loa_alu_rrr (AluOPRRR.Andn) (loa_bitcast (put_in_reg y) $F64 $I64) mask)))
+    (value_reg (loa_bitcast (loa_alu_rrr (AluOPRRR.Or) a b) $I64 $F64))))
 
 ;;;; Rules for `icmp` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -361,7 +520,7 @@
 ;; `sltu` with a materialized constant (kept simple).
 (rule (lower_int_compare (int_compare_decompose (IntCC.Equal) x y))
   (value_reg (loa_alu_rri12
-    (AluOPRRI.Slti)
+    (AluOPRRI.Sltui)
     (loa_alu_rrr (AluOPRRR.Xor) x y)
     (imm12 1))))
 (rule (lower_int_compare (int_compare_decompose (IntCC.NotEqual) x y))
@@ -425,16 +584,20 @@
 (rule (shift32 $I16) 16)
 (rule (shift32 $I32) 32)
 
+;; The narrow integer overflow operations detect overflow at the *declared*
+;; width: compute the result in a wider register and compare it with the value
+;; truncated (and re-extended) to the declared type.
+
 (rule 0 (lower (uadd_overflow $I64 x y))
   (let ((sum Reg (loa_alu_rrr (AluOPRRR.AddD) (put_in_reg x) (put_in_reg y)))
         (carry Reg (loa_alu_rrr (AluOPRRR.Sltu) sum (put_in_reg x))))
     (output_pair (value_reg sum) (value_reg carry))))
 
-(rule 1 (lower (uadd_overflow $I32 x y))
+(rule 1 (lower (uadd_overflow (fits_in_32 (ty_int ty)) x y))
   (let ((x64 Reg (zext x))
         (y64 Reg (zext y))
         (sum Reg (loa_alu_rrr (AluOPRRR.AddD) x64 y64))
-        (carry Reg (loa_alu_rrshift (AluOPRRShift.SrliD) sum 32)))
+        (carry Reg (loa_alu_rrshift (AluOPRRShift.SrliD) sum (shift32 ty))))
     (output_pair (value_reg sum) (value_reg carry))))
 
 (rule 0 (lower (sadd_overflow $I64 x y))
@@ -447,10 +610,10 @@
 
 (rule 1 (lower (sadd_overflow (fits_in_32 (ty_int ty)) x y))
   (let ((sum64 Reg (loa_alu_rrr (AluOPRRR.AddD) (sext x) (sext y)))
-        (sumw Reg (loa_alu_rrr (AluOPRRR.AddW) (sext x) (sext y)))
+        (sum Reg (loa_extend sum64 ty $I64 true))
         (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg)
-          (loa_alu_rrr (AluOPRRR.Xor) sum64 sumw))))
-    (output_pair (value_reg sumw) (value_reg ovf))))
+          (loa_alu_rrr (AluOPRRR.Xor) sum64 sum))))
+    (output_pair (value_reg sum) (value_reg ovf))))
 
 (rule 0 (lower (ssub_overflow $I64 x y))
   (let ((diff Reg (loa_alu_rrr (AluOPRRR.SubD) (put_in_reg x) (put_in_reg y)))
@@ -462,10 +625,10 @@
 
 (rule 1 (lower (ssub_overflow (fits_in_32 (ty_int ty)) x y))
   (let ((diff64 Reg (loa_alu_rrr (AluOPRRR.SubD) (sext x) (sext y)))
-        (diffw Reg (loa_alu_rrr (AluOPRRR.SubW) (sext x) (sext y)))
+        (diff Reg (loa_extend diff64 ty $I64 true))
         (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg)
-          (loa_alu_rrr (AluOPRRR.Xor) diff64 diffw))))
-    (output_pair (value_reg diffw) (value_reg ovf))))
+          (loa_alu_rrr (AluOPRRR.Xor) diff64 diff))))
+    (output_pair (value_reg diff) (value_reg ovf))))
 
 (rule 0 (lower (usub_overflow $I64 x y))
   (let ((diff Reg (loa_alu_rrr (AluOPRRR.SubD) (put_in_reg x) (put_in_reg y)))
@@ -473,8 +636,11 @@
     (output_pair (value_reg diff) (value_reg borrow))))
 
 (rule 1 (lower (usub_overflow (fits_in_32 (ty_int ty)) x y))
-  (let ((diff Reg (loa_alu_rrr (AluOPRRR.SubW) (put_in_reg x) (put_in_reg y)))
-        (borrow Reg (loa_alu_rrr (AluOPRRR.Sltu) (put_in_reg x) (put_in_reg y))))
+  (let ((x64 Reg (zext x))
+        (y64 Reg (zext y))
+        (diff64 Reg (loa_alu_rrr (AluOPRRR.SubD) x64 y64))
+        (diff Reg (loa_extend diff64 ty $I64 false))
+        (borrow Reg (loa_alu_rrr (AluOPRRR.Sltu) x64 y64)))
     (output_pair (value_reg diff) (value_reg borrow))))
 
 (rule 0 (lower (umul_overflow $I64 x y))
@@ -486,9 +652,10 @@
 (rule 1 (lower (umul_overflow (fits_in_32 (ty_int ty)) x y))
   (let ((x64 Reg (zext x))
         (y64 Reg (zext y))
-        (lo Reg (loa_alu_rrr (AluOPRRR.MulW) x64 y64))
-        (hi Reg (loa_alu_rrr (AluOPRRR.MulhWu) x64 y64))
-        (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg) hi)))
+        (prod Reg (loa_alu_rrr (AluOPRRR.MulD) x64 y64))
+        (lo Reg (loa_extend prod ty $I64 false))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg)
+          (loa_alu_rrr (AluOPRRR.Xor) prod lo))))
     (output_pair (value_reg lo) (value_reg ovf))))
 
 (rule 0 (lower (smul_overflow $I64 x y))
@@ -502,29 +669,39 @@
 (rule 1 (lower (smul_overflow (fits_in_32 (ty_int ty)) x y))
   (let ((x64 Reg (sext x))
         (y64 Reg (sext y))
-        (lo64 Reg (loa_alu_rrr (AluOPRRR.MulD) x64 y64))
-        (low Reg (loa_alu_rrr (AluOPRRR.MulW) x64 y64))
+        (prod Reg (loa_alu_rrr (AluOPRRR.MulD) x64 y64))
+        (lo Reg (loa_extend prod ty $I64 true))
         (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg)
-          (loa_alu_rrr (AluOPRRR.Xor) lo64 low))))
-    (output_pair (value_reg low) (value_reg ovf))))
+          (loa_alu_rrr (AluOPRRR.Xor) prod lo))))
+    (output_pair (value_reg lo) (value_reg ovf))))
 
 ;;;; Rules for `umin`/`umax`/`smin`/`smax` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; Canonicalize operands before the 64-bit comparison: `ireduce` leaves the high
+;; bits of narrow values undefined.
 (rule (lower (umin (fits_in_64 (ty_int ty)) x y))
-  (let ((cond Reg (loa_alu_rrr (AluOPRRR.Sltu) (put_in_reg y) (put_in_reg x))))
-    (value_reg (loa_select cond (put_in_reg y) (put_in_reg x)))))
+  (let ((xu Reg (zext x))
+        (yu Reg (zext y))
+        (cond Reg (loa_alu_rrr (AluOPRRR.Sltu) yu xu)))
+    (value_reg (loa_select cond yu xu))))
 
 (rule (lower (umax (fits_in_64 (ty_int ty)) x y))
-  (let ((cond Reg (loa_alu_rrr (AluOPRRR.Sltu) (put_in_reg y) (put_in_reg x))))
-    (value_reg (loa_select cond (put_in_reg x) (put_in_reg y)))))
+  (let ((xu Reg (zext x))
+        (yu Reg (zext y))
+        (cond Reg (loa_alu_rrr (AluOPRRR.Sltu) yu xu)))
+    (value_reg (loa_select cond xu yu))))
 
 (rule (lower (smin (fits_in_64 (ty_int ty)) x y))
-  (let ((cond Reg (loa_alu_rrr (AluOPRRR.Slt) (put_in_reg y) (put_in_reg x))))
-    (value_reg (loa_select cond (put_in_reg y) (put_in_reg x)))))
+  (let ((xs Reg (sext x))
+        (ys Reg (sext y))
+        (cond Reg (loa_alu_rrr (AluOPRRR.Slt) ys xs)))
+    (value_reg (loa_select cond ys xs))))
 
 (rule (lower (smax (fits_in_64 (ty_int ty)) x y))
-  (let ((cond Reg (loa_alu_rrr (AluOPRRR.Slt) (put_in_reg y) (put_in_reg x))))
-    (value_reg (loa_select cond (put_in_reg x) (put_in_reg y)))))
+  (let ((xs Reg (sext x))
+        (ys Reg (sext y))
+        (cond Reg (loa_alu_rrr (AluOPRRR.Slt) ys xs)))
+    (value_reg (loa_select cond xs ys))))
 
 ;;;; Rules for `uextend`/`sextend`/`ireduce` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -539,15 +716,38 @@
 
 ;;;; Rules for `bitcast` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(rule 0 (lower (bitcast to _ x @ (value_type from)))
-  (if-let true (ty_equal (lane_type from) (lane_type to)))
-  (value_reg (loa_bitcast (put_in_reg x) from to)))
+;; Bitcasts between same-width scalar types.  Register-to-register bitcasts
+;; need a move between the integer and floating-point register files; integer
+;; and float identities are no-ops.
+(rule 1 (lower (bitcast $I8 _ x @ (value_type $I8)))
+  (value_reg (put_in_reg x)))
+
+(rule 1 (lower (bitcast $I16 _ x @ (value_type $I16)))
+  (value_reg (put_in_reg x)))
 
 (rule 1 (lower (bitcast $I32 _ x @ (value_type $I32)))
   (value_reg (put_in_reg x)))
 
 (rule 1 (lower (bitcast $I64 _ x @ (value_type $I64)))
   (value_reg (put_in_reg x)))
+
+(rule 1 (lower (bitcast $F32 _ x @ (value_type $F32)))
+  (value_reg (put_in_reg x)))
+
+(rule 1 (lower (bitcast $F64 _ x @ (value_type $F64)))
+  (value_reg (put_in_reg x)))
+
+(rule (lower (bitcast $F32 _ x @ (value_type $I32)))
+  (value_reg (loa_bitcast (put_in_reg x) $I32 $F32)))
+
+(rule (lower (bitcast $I32 _ x @ (value_type $F32)))
+  (value_reg (loa_bitcast (put_in_reg x) $F32 $I32)))
+
+(rule (lower (bitcast $F64 _ x @ (value_type $I64)))
+  (value_reg (loa_bitcast (put_in_reg x) $I64 $F64)))
+
+(rule (lower (bitcast $I64 _ x @ (value_type $F64)))
+  (value_reg (loa_bitcast (put_in_reg x) $F64 $I64)))
 
 ;;;; Rules for float arithmetic ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -583,13 +783,16 @@
     (put_in_reg y)
     (put_in_reg z))))
 
-;; WebAssembly `min`/`max` propagate NaNs, which is exactly what the `*a`
-;; (NaN-propagating) variants of LoongArch's FMIN/FMAX do.
+;; WebAssembly `min`/`max` propagate NaNs.  The base ISA's FMIN/FMAX return
+;; the non-NaN operand when one input is NaN, and FMINA/FMAXA compare absolute
+;; values, so neither implements the required semantics directly; use a
+;; dedicated pseudo-instruction that adds explicit NaN handling around FMIN/FMAX
+;; (which does get the signed-zero rules right).
 (rule (lower (fmin (ty_scalar_float ty) x y))
-  (value_reg (loa_fpu_rrr (FpuOPRRR.Fmina) ty (put_in_reg x) (put_in_reg y))))
+  (value_reg (loa_fminmax ty true (put_in_reg x) (put_in_reg y))))
 
 (rule (lower (fmax (ty_scalar_float ty) x y))
-  (value_reg (loa_fpu_rrr (FpuOPRRR.Fmaxa) ty (put_in_reg x) (put_in_reg y))))
+  (value_reg (loa_fminmax ty false (put_in_reg x) (put_in_reg y))))
 
 ;;;; Rules for `fpromote`/`fdemote` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

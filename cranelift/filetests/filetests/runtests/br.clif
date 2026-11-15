@@ -10,6 +10,7 @@ target pulley32be
 target pulley64
 target pulley64be
 
+target loongarch64
 function %jump() -> i8 {
 block0:
     jump block2

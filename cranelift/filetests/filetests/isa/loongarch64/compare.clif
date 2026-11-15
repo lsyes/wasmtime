@@ -1,0 +1,103 @@
+test compile
+target loongarch64
+
+function %icmp_eq(i64, i64) -> i8 {
+block0(v0: i64, v1: i64):
+  v2 = icmp eq v0, v1
+  return v2
+}
+; check: Xor $$a0,$$a0,$$a1
+; check: Sltui $$a0,$$a0,+1
+
+function %icmp_ne_i32(i32, i32) -> i8 {
+block0(v0: i32, v1: i32):
+  v2 = icmp ne v0, v1
+  return v2
+}
+; check: Xor $$a3,$$a0,$$a1
+; check: Sltu $$a0,$$zero,$$a3
+
+function %icmp_slt_i32(i32, i32) -> i8 {
+block0(v0: i32, v1: i32):
+  v2 = icmp slt v0, v1
+  return v2
+}
+; check: extend s64 $$a0,$$a0,32
+; check: extend s64 $$a1,$$a1,32
+; check: Slt $$a0,$$a0,$$a1
+
+function %icmp_ult_i64(i64, i64) -> i8 {
+block0(v0: i64, v1: i64):
+  v2 = icmp ult v0, v1
+  return v2
+}
+; check: Sltu $$a0,$$a0,$$a1
+
+function %icmp_sge_imm(i32) -> i8 {
+block0(v0: i32):
+  v1 = iconst.i32 7
+  v2 = icmp sge v0, v1
+  return v2
+}
+; check: Slt $$a3,$$a0,$$a1
+; check: Xori $$a0,$$a3,+1
+
+function %brif_eq(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+  brif v0, block1(v0), block2(v1)
+block1(v2: i64):
+  return v2
+block2(v3: i64):
+  return v3
+}
+; check: br_if ne $$a0,$$zero
+
+function %brif_ult(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+  v2 = icmp ult v0, v1
+  brif v2, block1(v0), block2(v1)
+block1(v3: i32):
+  return v3
+block2(v4: i32):
+  return v4
+}
+; check: br_if ult $$a2,$$a3
+
+function %fcmp_lt(f64, f64) -> i8 {
+block0(v0: f64, v1: f64):
+  v2 = fcmp lt v0, v1
+  return v2
+}
+; check: fcmp.Clt.f64 $$a0,$$f0,$$f1
+
+function %fcmp_uno(f32, f32) -> i8 {
+block0(v0: f32, v1: f32):
+  v2 = fcmp uno v0, v1
+  return v2
+}
+; check: fcmp.Cun.f32 $$a0,$$f0,$$f1
+
+function %select_f64(f64, f64, i32) -> f64 {
+block0(v0: f64, v1: f64, v2: i32):
+  v3 = select v2, v0, v1
+  return v3
+}
+; check: fsel.f64 $$f0,$$f0,$$f1,$$a0
+
+function %br_table(i32) -> i32 {
+block0(v0: i32):
+  br_table v0, block1(v0), [block2(v0), block3(v0)]
+block1(v1: i32):
+  v2 = iconst.i32 0
+  v3 = iadd v1, v2
+  return v3
+block2(v4: i32):
+  v5 = iconst.i32 1
+  v6 = iadd v4, v5
+  return v6
+block3(v7: i32):
+  v8 = iconst.i32 2
+  v9 = iadd v7, v8
+  return v9
+}
+; check: br_table $$a0

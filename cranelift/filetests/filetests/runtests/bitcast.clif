@@ -11,6 +11,7 @@ target pulley32be
 target pulley64
 target pulley64be
 
+target loongarch64
 function %bitcast_if32(i32) -> f32 {
 block0(v0: i32):
   v1 = bitcast.f32 v0

@@ -3,8 +3,8 @@ use crate::cdsl::isa::TargetIsa;
 use std::fmt;
 
 mod arm64;
-mod pulley;
 mod loongarch64;
+mod pulley;
 mod riscv64;
 mod s390x;
 pub(crate) mod x86;

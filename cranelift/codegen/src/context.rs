@@ -291,12 +291,16 @@ impl Context {
 
     /// Perform NaN canonicalizing rewrites on the function.
     pub fn canonicalize_nans(&mut self, isa: &dyn TargetIsa) -> CodegenResult<()> {
-        // Currently only RiscV64 is the only arch that may not have vector support.
+        // The canonicalization pass uses SIMD values (a vector select) when
+        // the target supports them, and a scalar select otherwise.  RISC-V
+        // may or may not have vector support; LoongArch64 does not implement
+        // LSX yet, so it must use the scalar path.
         let has_vector_support = match isa.triple().architecture {
             Architecture::Riscv64(_) => match isa.isa_flags().iter().find(|f| f.name == "has_v") {
                 Some(value) => value.as_bool().unwrap_or(false),
                 None => false,
             },
+            Architecture::LoongArch64 => false,
             _ => true,
         };
         do_nan_canonicalization(&mut self.func, has_vector_support);

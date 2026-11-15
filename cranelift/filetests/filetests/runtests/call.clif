@@ -9,6 +9,7 @@ target riscv64
 target riscv64 has_c has_zcb
 
 
+target loongarch64
 function %callee_i64(i64) -> i64 {
 block0(v0: i64):
     v2 = iconst.i64 10

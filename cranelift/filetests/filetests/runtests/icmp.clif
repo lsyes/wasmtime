@@ -25,6 +25,7 @@ target pulley64be
 ; We were not correctly handling the fact that the rhs constant value
 ; overflows its type when viewed as a signed value, and thus encoding the wrong
 ; value into the resulting instruction.
+target loongarch64
 function %overflow_rhs_const(i8) -> i8 {
 block0(v0: i8):
     v1 = iconst.i8 192
