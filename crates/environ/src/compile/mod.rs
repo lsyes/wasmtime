@@ -349,6 +349,10 @@ pub trait Compiler: Send + Sync {
             Aarch64(_) => (Architecture::Aarch64, object::elf::FileFlags(0)),
             S390x => (Architecture::S390x, object::elf::FileFlags(0)),
             Riscv64(_) => (Architecture::Riscv64, object::elf::FileFlags(0)),
+            LoongArch64 => (
+                Architecture::LoongArch64,
+                object::elf::EF_LARCH_OBJABI_V1,
+            ),
             // XXX: the `object` crate won't successfully build an object
             // with relocations and such if it doesn't know the
             // architecture, so just pretend we are riscv64. Yolo!
@@ -412,6 +416,9 @@ pub trait Compiler: Send + Sync {
             // 64 KB is the maximal page size (i.e. memory translation granule size)
             // supported by the architecture and is used on some platforms.
             (_, Architecture::Aarch64(..)) => 0x10000,
+            // LoongArch Linux kernels support 4 KiB, 16 KiB and 64 KiB pages;
+            // align conservatively to 64 KiB so executables work on all of them.
+            (_, Architecture::LoongArch64) => 0x10000,
             _ => 0x1000,
         }
     }

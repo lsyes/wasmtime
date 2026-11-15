@@ -325,6 +325,17 @@ unsafe fn get_trap_registers(cx: *mut libc::c_void, _signum: libc::c_int) -> Tra
                 lr: None,
             }
         }
+        all(target_os = "linux", target_arch = "loongarch64") => {
+            let cx = unsafe { &*(cx as *const libc::ucontext_t) };
+            TrapRegisters {
+                pc: cx.uc_mcontext.__pc as usize,
+                // $fp is $r22.
+                fp: cx.uc_mcontext.__gregs[22] as usize,
+                // The stack-limit check in the prologue runs before the frame
+                // is established, with the return address still in $ra.
+                lr: Some(cx.uc_mcontext.__gregs[1] as usize),
+            }
+        }
         all(target_os = "freebsd", target_arch = "aarch64") => {
             let cx = unsafe { &*(cx as *const libc::ucontext_t) };
             TrapRegisters {
@@ -444,6 +455,15 @@ unsafe fn store_handler_in_ucontext(cx: *mut libc::c_void, handler: &Handler) {
             cx.uc_mcontext.__gregs[libc::REG_SP] = handler.sp as _;
             cx.uc_mcontext.__gregs[libc::REG_A0] = 0;
             cx.uc_mcontext.__gregs[libc::REG_A0 + 1] = 0;
+        }
+        all(target_os = "linux", target_arch = "loongarch64") => {
+            let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };
+            cx.uc_mcontext.__pc = handler.pc as _;
+            cx.uc_mcontext.__gregs[22] = handler.fp as _;
+            cx.uc_mcontext.__gregs[3] = handler.sp as _;
+            // $a0 and $a1 carry the exception payload.
+            cx.uc_mcontext.__gregs[4] = 0;
+            cx.uc_mcontext.__gregs[5] = 0;
         }
         all(target_os = "redox", target_arch = "x86_64") => {
             let cx = unsafe { cx.cast::<libc::ucontext_t>().as_mut().unwrap() };

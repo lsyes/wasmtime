@@ -27,6 +27,10 @@ cfg_select! {
         mod riscv64_linux;
         pub(crate) use riscv64_linux::clear_cache;
     }
+    all(target_arch = "loongarch64", target_os = "linux") => {
+        mod loongarch64_linux;
+        pub(crate) use loongarch64_linux::clear_cache;
+    }
     _ => {
         /// See docs on [crate::clear_cache] for a description of what this function is trying to do.
         pub(crate) fn clear_cache(
