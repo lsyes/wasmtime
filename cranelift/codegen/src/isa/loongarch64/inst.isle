@@ -295,6 +295,171 @@
     (EmitIsland
       (needed_space u32))
 
+    ;;;; LSX (vector) instructions ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+    ;; A vector ALU operation with two vector register sources.
+    (VecAluRRR
+      (op VecALUOp)
+      (lane VecLane)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg))
+
+    ;; A vector ALU operation with one vector register source.
+    (VecAluRR
+      (op VecUnALUOp)
+      (lane VecLane)
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; A vector ALU operation with a vector register source and an immediate.
+    (VecAluRRImm
+      (op VecALUImmOp)
+      (lane VecLane)
+      (rd WritableReg)
+      (rs Reg)
+      (imm u8))
+
+    ;; A vector operation taking one vector register and an 8-bit immediate
+    ;; (vshuf4i, vextrins, vbitseli, vpermi, vreplvei).
+    (VecLaneImm
+      (op VecLaneImmOp)
+      (lane VecLane)
+      (rd WritableReg)
+      (rs Reg)
+      (imm u8))
+
+    ;; vshuf.b: per-byte two-source shuffle.  `mask` supplies, for each output
+    ;; byte, bit 4 to select the source vector and bits 3..0 the source lane.
+    (VecShufB
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg)
+      (mask Reg))
+
+    ;; vbitsel.v: `vd = (rs1 & !mask) | (rs2 & mask)`.
+    (VecBitsel
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg)
+      (mask Reg))
+
+    ;; Widen the low or high half of the lanes to double width
+    ;; (`vsllwil.*` with a zero shift, or `vexth.*`).
+    (VecWiden
+      (rd WritableReg)
+      (rs Reg)
+      (lane VecLane)
+      (high bool)
+      (signed bool))
+
+    ;; A vector floating-point operation with two register sources.
+    (VecFAluRRR
+      (op VecFALUOp)
+      (lane VecLane)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg))
+
+    ;; A vector floating-point operation with one register source.
+    (VecFAluRR
+      (op VecFUnALUOp)
+      (lane VecLane)
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; A vector fused multiply-add: `vd = rs1 * rs2 + rs3`.
+    (VecFma
+      (lane VecLane)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg)
+      (rs3 Reg))
+
+    ;; Copy a vector and move a general-purpose register into one lane
+    ;; (vor.v + vinsgr2vr).
+    (VecInsGpr
+      (rd WritableReg)
+      (vec Reg)
+      (val Reg)
+      (lane VecLane)
+      (idx u8))
+
+    ;; Move a vector lane into a general-purpose register (vpickve2gr).
+    (VecPickGpr
+      (rd WritableReg)
+      (rs Reg)
+      (lane VecLane)
+      (signed bool)
+      (idx u8))
+
+    ;; Broadcast a general-purpose register to all lanes (vreplgr2vr).
+    (VecReplGpr
+      (rd WritableReg)
+      (rs Reg)
+      (lane VecLane))
+
+    ;; Broadcast a vector lane to all lanes (vreplvei).
+    (VecReplLane
+      (rd WritableReg)
+      (rs Reg)
+      (lane VecLane)
+      (idx u8))
+
+    ;; A vector load with a 12-bit signed offset.
+    (VecLoad
+      (rd WritableReg)
+      (flags MemFlagsData)
+      (from AMode))
+
+    ;; A vector store with a 12-bit signed offset.
+    (VecStore
+      (to AMode)
+      (flags MemFlagsData)
+      (src Reg))
+
+    ;; A vector load with a register offset (vldx).
+    (VecLoadX
+      (rd WritableReg)
+      (base Reg)
+      (index Reg)
+      (flags MemFlagsData))
+
+    ;; A vector store with a register offset (vstx).
+    (VecStoreX
+      (base Reg)
+      (index Reg)
+      (src Reg)
+      (flags MemFlagsData))
+
+    ;; Load a scalar and replicate it to all lanes (vldrepl).
+    (VecLoadRepl
+      (rd WritableReg)
+      (lane VecLane)
+      (flags MemFlagsData)
+      (from AMode))
+
+    ;; Store one lane to memory (vstelm).
+    (VecStoreLane
+      (to AMode)
+      (src Reg)
+      (lane VecLane)
+      (idx u8)
+      (flags MemFlagsData))
+
+    ;; Materialize an arbitrary 128-bit constant.
+    (VecConst
+      (rd WritableReg)
+      (constant VCodeConstant))
+
+    ;; A vector floating-point comparison producing an all-ones/all-zeros mask.
+    (VecFCmp
+      (cond VecFCmpCond)
+      (lane VecLane)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg))
+
   )
 )
 
@@ -392,6 +557,218 @@
   (StB) (StH) (StW) (StD)
   (FstS) (FstD)
 ))
+
+;;;; Vector (LSX) operations ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; The lane width of a vector operation.
+(type VecLane (enum (B) (H) (W) (D)))
+
+;; Binary vector operations.  `Lt`/`Le`/`Eq` produce an all-ones/all-zeros
+;; lane mask; the `S`/`U` suffixes select signed or unsigned comparisons.
+(type VecALUOp (enum
+  (Add) (Sub) (Mul)
+  (MulhS) (MulhU)
+  (DivS) (DivU) (ModS) (ModU)
+  (MinS) (MinU) (MaxS) (MaxU)
+  (AvgS) (AvgU) (AvgrS) (AvgrU)
+  (And) (Or) (Xor) (Nor) (Andn) (Orn)
+  (Sll) (Srl) (Sra)
+  (LtS) (LtU) (LeS) (LeU) (Eq)
+  (AddSatS) (AddSatU) (SubSatS) (SubSatU)
+  (Signcov)
+  (AbsdS) (AbsdU)
+))
+
+;; Unary vector operations.
+(type VecUnALUOp (enum
+  (Neg) (Pcnt) (Clo) (Clz)
+  ;; `vmskltz.b/h/w/d`: pack the sign bit of each lane into the low bits.
+  (MaskLtZ)
+  ;; `vmsknz.b`: pack the non-zero-ness of each byte into the low bits.
+  (MaskNz)
+))
+
+;; Vector floating-point binary operations.
+(type VecFALUOp (enum
+  (Add) (Sub) (Mul) (Div) (Min) (Max)
+))
+
+;; Vector floating-point unary operations.
+(type VecFUnALUOp (enum
+  (Sqrt)
+))
+
+;; Vector operations with a 5..7-bit lane shift amount or a 5-bit signed
+;; immediate (vslli, vsrli, vsrai, vslti, vslei, vseqi, ...).
+(type VecALUImmOp (enum
+  (Slli) (Srli) (Srai) (SltS) (SltU) (LeS) (LeU) (Eq)
+  (MinS) (MinU) (MaxS) (MaxU)
+))
+
+;; Vector operations taking a small immediate (vshuf4i, vextrins, vbitseli,
+;; vpermi, vreplvei, and the bit-set/clear/flip and and/or/xor immediate
+;; forms).
+(type VecLaneImmOp (enum
+  (Shuf4i) (Extrinsi) (Bitseli) (Permi) (Replvei)
+  (Andi) (Ori) (Xori) (Nori)
+  (Bitclri) (Bitrevi) (Bitseti)
+))
+
+;; Vector floating-point comparison conditions (`vfcmp.cond.s/d`).
+(type VecFCmpCond (enum
+  (Caf) (Cun) (Ceq) (Cueq) (Clt) (Cult) (Cle) (Cule)
+  (Cne) (Cor) (Cugt) (Cuge) (Cune)
+))
+
+;; An extractor matching 128-bit vector types with floating-point lanes.
+(decl ty_float_vec128 (Type) Type)
+(extern extractor ty_float_vec128 ty_float_vec128)
+
+;; The lane width of a vector type.
+(decl vec_lane (Type) VecLane)
+(rule (vec_lane $I8X16) (VecLane.B))
+(rule (vec_lane $I16X8) (VecLane.H))
+(rule (vec_lane $I32X4) (VecLane.W))
+(rule (vec_lane $I64X2) (VecLane.D))
+(rule (vec_lane $F32X4) (VecLane.W))
+(rule (vec_lane $F64X2) (VecLane.D))
+
+;; Constructors for vector instructions.
+(decl vec_alu_rrr (VecALUOp VecLane Reg Reg) Reg)
+(rule (vec_alu_rrr op lane x y)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecAluRRR op lane dst x y))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_alu_rr (VecUnALUOp VecLane Reg) Reg)
+(rule (vec_alu_rr op lane x)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecAluRR op lane dst x))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_alu_rri (VecALUImmOp VecLane Reg u8) Reg)
+(rule (vec_alu_rri op lane x imm)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecAluRRImm op lane dst x imm))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_lane_imm (VecLaneImmOp VecLane Reg u8) Reg)
+(rule (vec_lane_imm op lane x imm)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecLaneImm op lane dst x imm))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_repl_lane (VecLane Reg u8) Reg)
+(rule (vec_repl_lane lane x idx)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecReplLane dst x lane idx))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_ins_lane (VecLane Reg Reg u8) Reg)
+(rule (vec_ins_lane lane vec val idx)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecInsGpr dst vec val lane idx))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_pick_gpr (VecLane Reg bool u8) Reg)
+(rule (vec_pick_gpr lane x signed idx)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.VecPickGpr dst x lane signed idx))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_repl_gpr (VecLane Reg) Reg)
+(rule (vec_repl_gpr lane x)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecReplGpr dst x lane))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_shuf_b (Reg Reg Reg) Reg)
+(rule (vec_shuf_b a b mask)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecShufB dst a b mask))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_fcmp (VecFCmpCond VecLane Reg Reg) Reg)
+(rule (vec_fcmp cond lane x y)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecFCmp cond lane dst x y))))
+    (writable_reg_to_reg dst)))
+
+;; Map a FloatCC to a `vfcmp` condition.  `gt`/`ge` are the swapped-operand
+;; forms of `lt`/`le`.
+(decl floatcc_to_veccond (FloatCC) VecFCmpCond)
+(rule (floatcc_to_veccond (FloatCC.Ordered)) (VecFCmpCond.Cor))
+(rule (floatcc_to_veccond (FloatCC.Unordered)) (VecFCmpCond.Cun))
+(rule (floatcc_to_veccond (FloatCC.Equal)) (VecFCmpCond.Ceq))
+(rule (floatcc_to_veccond (FloatCC.NotEqual)) (VecFCmpCond.Cune))
+(rule (floatcc_to_veccond (FloatCC.OrderedNotEqual)) (VecFCmpCond.Cne))
+(rule (floatcc_to_veccond (FloatCC.UnorderedOrEqual)) (VecFCmpCond.Cueq))
+(rule (floatcc_to_veccond (FloatCC.LessThan)) (VecFCmpCond.Clt))
+(rule (floatcc_to_veccond (FloatCC.LessThanOrEqual)) (VecFCmpCond.Cle))
+(rule (floatcc_to_veccond (FloatCC.GreaterThan)) (VecFCmpCond.Cugt))
+(rule (floatcc_to_veccond (FloatCC.GreaterThanOrEqual)) (VecFCmpCond.Cuge))
+(rule (floatcc_to_veccond (FloatCC.UnorderedOrLessThan)) (VecFCmpCond.Cult))
+(rule (floatcc_to_veccond (FloatCC.UnorderedOrLessThanOrEqual)) (VecFCmpCond.Cule))
+(rule (floatcc_to_veccond (FloatCC.UnorderedOrGreaterThan)) (VecFCmpCond.Cugt))
+(rule (floatcc_to_veccond (FloatCC.UnorderedOrGreaterThanOrEqual)) (VecFCmpCond.Cuge))
+
+;; The lane width of a floating-point vector operation.
+(decl vec_float_lane (Type) VecLane)
+(rule (vec_float_lane $F32X4) (VecLane.W))
+(rule (vec_float_lane $F64X2) (VecLane.D))
+
+(decl vec_falu_rrr (VecFALUOp VecLane Reg Reg) Reg)
+(rule (vec_falu_rrr op lane x y)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecFAluRRR op lane dst x y))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_falu_rr (VecFUnALUOp VecLane Reg) Reg)
+(rule (vec_falu_rr op lane x)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecFAluRR op lane dst x))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_fma (VecLane Reg Reg Reg) Reg)
+(rule (vec_fma lane x y z)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecFma lane dst x y z))))
+    (writable_reg_to_reg dst)))
+
+;; Widen the low or high half of the lanes of a vector.
+(decl vec_widen (VecLane bool bool Reg) Reg)
+(rule (vec_widen lane high signed x)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecWiden dst x lane high signed))))
+    (writable_reg_to_reg dst)))
+
+(decl vec_bitsel (Reg Reg Reg) Reg)
+(rule (vec_bitsel x y mask)
+  (let ((dst WritableReg (temp_writable_reg $I8X16))
+        (_ Unit (emit (MInst.VecBitsel dst x y mask))))
+    (writable_reg_to_reg dst)))
+
+;; A vector load.
+(decl vec_load (WritableReg AMode MemFlagsData) MInst)
+(rule (vec_load rd addr flags) (MInst.VecLoad rd flags addr))
+
+;; A vector store.
+(decl vec_store (AMode Reg MemFlagsData) MInst)
+(rule (vec_store addr src flags) (MInst.VecStore addr flags src))
+
+;; Convert a wasm `i8x16.shuffle` mask into a `vshuf.b` mask.  `vshuf.b`
+;; takes bit 4 of each mask byte as the source selector (bit 4 set selects the
+;; first operand) and bits 3..0 as the source lane; wasm selects the first
+;; operand for indices `0..16` and the second for `16..32`.
+(decl vec_shuffle_const (u128) VCodeConstant)
+(extern constructor vec_shuffle_const vec_shuffle_const)
+
+;; Load a 128-bit constant from the constant pool.
+(decl vec_const (Type VCodeConstant) Reg)
+(rule (vec_const ty cst)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.VecConst dst cst))))
+    (writable_reg_to_reg dst)))
 
 ;;;; Primitive external types ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 

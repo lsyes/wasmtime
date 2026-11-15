@@ -119,6 +119,68 @@ pub(crate) fn enc_dbar(hint: u32) -> u32 {
     0x3872_0000 | (hint << 15)
 }
 
+//=============================================================================
+// LSX vector instruction formats.
+//
+// Vector registers are encoded exactly like integer register numbers in the
+// same bit positions.
+
+/// 3-register vector format: `vd, vj, vk`.
+#[inline]
+pub(crate) fn enc_vvv(base: u32, vd: u32, vj: u32, vk: u32) -> u32 {
+    debug_assert!(vd < 32 && vj < 32 && vk < 32);
+    base | vd | (vj << 5) | (vk << 10)
+}
+
+/// 4-register vector format: `vd, vj, vk, va`.
+#[inline]
+pub(crate) fn enc_vvvv(base: u32, vd: u32, vj: u32, vk: u32, va: u32) -> u32 {
+    debug_assert!(vd < 32 && vj < 32 && vk < 32 && va < 32);
+    base | vd | (vj << 5) | (vk << 10) | (va << 15)
+}
+
+/// 2-register vector format: `vd, vj`.
+#[inline]
+pub(crate) fn enc_vv(base: u32, vd: u32, vj: u32) -> u32 {
+    debug_assert!(vd < 32 && vj < 32);
+    base | vd | (vj << 5)
+}
+
+/// Vector register plus a small immediate at bit 10: `vd, vj, imm`.
+#[inline]
+pub(crate) fn enc_vv_imm(base: u32, vd: u32, vj: u32, imm: u32) -> u32 {
+    debug_assert!(vd < 32 && vj < 32);
+    base | vd | (vj << 5) | (imm << 10)
+}
+
+/// Vector load/store format: `vd, rj, si12`.
+#[inline]
+pub(crate) fn enc_vld_st(base: u32, vd: u32, rj: u32, off: u32) -> u32 {
+    debug_assert!(vd < 32 && rj < 32 && off <= 0xfff);
+    base | vd | (rj << 5) | (off << 10)
+}
+
+/// `vstelm.<lane>` format: `vd, rj, si8, uiN`.
+#[inline]
+pub(crate) fn enc_vstelm(base: u32, vd: u32, rj: u32, off: u32, idx: u32) -> u32 {
+    debug_assert!(vd < 32 && rj < 32 && off <= 0xff && idx < 16);
+    base | vd | (rj << 5) | (off << 10) | (idx << 18)
+}
+
+/// `vldx`/`vstx` format: `vd, rj, rk`.
+#[inline]
+pub(crate) fn enc_vldx_stx(base: u32, vd: u32, rj: u32, rk: u32) -> u32 {
+    debug_assert!(vd < 32 && rj < 32 && rk < 32);
+    base | vd | (rj << 5) | (rk << 10)
+}
+
+pub(crate) const OP_VLD: u32 = 0x2c00_0000;
+pub(crate) const OP_VST: u32 = 0x2c40_0000;
+pub(crate) const OP_VLDX: u32 = 0x3840_0000;
+pub(crate) const OP_VSTX: u32 = 0x3844_0000;
+pub(crate) const OP_VSHUF_B: u32 = 0x0d50_0000;
+pub(crate) const OP_VBITSEL: u32 = 0x0d10_0000;
+
 pub(crate) const OP_BEQ: u32 = 0x5800_0000;
 pub(crate) const OP_BNE: u32 = 0x5c00_0000;
 pub(crate) const OP_BLT: u32 = 0x6000_0000;

@@ -187,9 +187,9 @@ impl TargetIsa for LoongArch64Backend {
         true
     }
 
-    fn supports_vector_load_store(&self, _ty: Type) -> bool {
-        // SIMD (LSX) is not implemented yet.
-        false
+    fn supports_vector_load_store(&self, ty: Type) -> bool {
+        use crate::ir::types::*;
+        matches!(ty, I8X16 | I16X8 | I32X4 | I64X2 | F32X4 | F64X2)
     }
 
     fn has_round(&self) -> bool {

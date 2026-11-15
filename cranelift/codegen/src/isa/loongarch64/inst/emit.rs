@@ -240,6 +240,71 @@ fn emit_store(sink: &mut MachBuffer<Inst>, state: &mut EmitState, inst: &Inst) {
     }
 }
 
+/// Emit a vector load (`vld`) or store (`vst`) of `op`, handling out-of-range
+/// offsets and PC-relative addresses.
+fn emit_vec_load(
+    sink: &mut MachBuffer<Inst>,
+    state: &mut EmitState,
+    rd: Writable<Reg>,
+    flags: MemFlagsData,
+    from: &AMode,
+    op: u32,
+) {
+    let (base, offset) = emit_vec_mem_base(sink, state, from);
+    if let Some(tc) = flags.trap_code() {
+        sink.add_trap(tc);
+    }
+    debug_assert!(Imm12::maybe_from_i64(offset).is_some());
+    sink.put4(enc_vld_st(op, reg_enc(rd.to_reg()), reg_enc(base), offset as u32));
+}
+
+fn emit_vec_store(
+    sink: &mut MachBuffer<Inst>,
+    state: &mut EmitState,
+    flags: MemFlagsData,
+    src: Reg,
+    to: &AMode,
+    op: u32,
+) {
+    let (base, offset) = emit_vec_mem_base(sink, state, to);
+    if let Some(tc) = flags.trap_code() {
+        sink.add_trap(tc);
+    }
+    debug_assert!(Imm12::maybe_from_i64(offset).is_some());
+    sink.put4(enc_vld_st(op, reg_enc(src), reg_enc(base), offset as u32));
+}
+
+/// Compute a base register and a 12-bit-encodable offset for a vector
+/// load/store.  Out-of-range offsets are materialized into the scratch
+/// register with a 64-bit constant load and an add.
+fn emit_vec_mem_base(
+    sink: &mut MachBuffer<Inst>,
+    state: &mut EmitState,
+    mem: &AMode,
+) -> (Reg, i64) {
+    let base = mem.get_base_register();
+    let offset = mem.get_offset_with_state(state);
+    match (base, Imm12::maybe_from_i64(offset)) {
+        (Some(base), Some(imm)) => (base, i64::from(imm.bits())),
+        (Some(base), None) => {
+            let tmp = writable_spilltmp_reg();
+            emit_load_imm(sink, tmp, offset as u64);
+            sink.put4(enc_rrr(
+                alu_rrr_base(AluOPRRR::AddD),
+                tmp.to_reg(),
+                base,
+                tmp.to_reg(),
+            ));
+            (tmp.to_reg(), 0)
+        }
+        (None, _) => {
+            let tmp = writable_spilltmp_reg();
+            emit_materialize_addr(sink, state, tmp, mem);
+            (tmp.to_reg(), 0)
+        }
+    }
+}
+
 impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
@@ -733,7 +798,15 @@ impl Inst {
                 emit_materialize_addr(sink, state, *rd, mem);
             }
             Inst::Mov { rd, rm, ty } => {
-                if ty.is_float() {
+                if ty.is_vector() {
+                    // `vor.v vd, vj, vj`
+                    sink.put4(enc_vvv(
+                        vec_alu_rrr_base(VecALUOp::Or, VecLane::B),
+                        reg_enc(rd.to_reg()),
+                        reg_enc(*rm),
+                        reg_enc(*rm),
+                    ));
+                } else if ty.is_float() {
                     let base = match *ty {
                         F32 => 0x0114_9400,
                         F64 => 0x0114_9800,
@@ -937,6 +1010,285 @@ impl Inst {
             Inst::EmitIsland { needed_space } => {
                 sink.emit_island(*needed_space, &mut state.ctrl_plane);
             }
+            Inst::VecAluRRR {
+                op,
+                lane,
+                rd,
+                rs1,
+                rs2,
+            } => {
+                sink.put4(enc_vvv(
+                    vec_alu_rrr_base(*op, *lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs1),
+                    reg_enc(*rs2),
+                ));
+            }
+            Inst::VecAluRR { op, lane, rd, rs } => {
+                sink.put4(enc_vv(
+                    vec_alu_rr_base(*op, *lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                ));
+            }
+            Inst::VecAluRRImm {
+                op,
+                lane,
+                rd,
+                rs,
+                imm,
+            } => {
+                sink.put4(enc_vv_imm(
+                    vec_alu_rri_base(*op, *lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                    u32::from(*imm),
+                ));
+            }
+            Inst::VecLaneImm {
+                op,
+                lane,
+                rd,
+                rs,
+                imm,
+            } => {
+                sink.put4(enc_vv_imm(
+                    vec_lane_imm_base(*op, *lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                    u32::from(*imm),
+                ));
+            }
+            Inst::VecShufB {
+                rd, rs1, rs2, mask,
+            } => {
+                sink.put4(enc_vvvv(
+                    OP_VSHUF_B,
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs1),
+                    reg_enc(*rs2),
+                    reg_enc(*mask),
+                ));
+            }
+            Inst::VecBitsel {
+                rd, rs1, rs2, mask,
+            } => {
+                sink.put4(enc_vvvv(
+                    OP_VBITSEL,
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs1),
+                    reg_enc(*rs2),
+                    reg_enc(*mask),
+                ));
+            }
+            Inst::VecWiden {
+                rd,
+                rs,
+                lane,
+                high,
+                signed,
+            } => {
+                let base = vec_widen_base(*lane, *high, *signed);
+                if *high {
+                    sink.put4(enc_vv(base, reg_enc(rd.to_reg()), reg_enc(*rs)));
+                } else {
+                    // `vsllwil.<wide>.<narrow> vd, vj, 0`
+                    sink.put4(enc_vv_imm(base, reg_enc(rd.to_reg()), reg_enc(*rs), 0));
+                }
+            }
+            Inst::VecFAluRRR {
+                op,
+                lane,
+                rd,
+                rs1,
+                rs2,
+            } => {
+                sink.put4(enc_vvv(
+                    vec_falu_rrr_base(*op, *lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs1),
+                    reg_enc(*rs2),
+                ));
+            }
+            Inst::VecFAluRR { op, lane, rd, rs } => {
+                sink.put4(enc_vv(
+                    vec_falu_rr_base(*op, *lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                ));
+            }
+            Inst::VecFma {
+                lane,
+                rd,
+                rs1,
+                rs2,
+                rs3,
+            } => {
+                sink.put4(enc_vvvv(
+                    vec_fma_base(*lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs1),
+                    reg_enc(*rs2),
+                    reg_enc(*rs3),
+                ));
+            }
+            Inst::VecInsGpr {
+                rd,
+                vec,
+                val,
+                lane,
+                idx,
+            } => {
+                debug_assert_eq!(val.class(), regalloc2::RegClass::Int);
+                // `vinsgr2vr` modifies the destination in place, so first copy
+                // the input vector.
+                sink.put4(enc_vvv(
+                    vec_alu_rrr_base(VecALUOp::Or, VecLane::B),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*vec),
+                    reg_enc(*vec),
+                ));
+                sink.put4(enc_vv_imm(
+                    vec_ins_gpr_base(*lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*val),
+                    u32::from(*idx),
+                ));
+            }
+            Inst::VecPickGpr {
+                rd,
+                rs,
+                lane,
+                signed,
+                idx,
+            } => {
+                let base = vec_pick_gpr_base(*lane, *signed);
+                sink.put4(enc_vv_imm(
+                    base,
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                    u32::from(*idx),
+                ));
+            }
+            Inst::VecReplGpr { rd, rs, lane } => {
+                debug_assert_eq!(rs.class(), regalloc2::RegClass::Int);
+                sink.put4(enc_vv(
+                    vec_repl_gpr_base(*lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                ));
+            }
+            Inst::VecReplLane { rd, rs, lane, idx } => {
+                sink.put4(enc_vv_imm(
+                    vec_lane_imm_base(VecLaneImmOp::Replvei, *lane),
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*rs),
+                    u32::from(*idx),
+                ));
+            }
+            Inst::VecLoad { rd, flags, from } => {
+                emit_vec_load(sink, state, *rd, *flags, from, OP_VLD);
+            }
+            Inst::VecStore { to, flags, src } => {
+                emit_vec_store(sink, state, *flags, *src, to, OP_VST);
+            }
+            Inst::VecLoadX {
+                rd,
+                base,
+                index,
+                flags,
+            } => {
+                if let Some(tc) = flags.trap_code() {
+                    sink.add_trap(tc);
+                }
+                sink.put4(enc_vldx_stx(
+                    OP_VLDX,
+                    reg_enc(rd.to_reg()),
+                    reg_enc(*base),
+                    reg_enc(*index),
+                ));
+            }
+            Inst::VecStoreX {
+                base,
+                index,
+                src,
+                flags,
+            } => {
+                if let Some(tc) = flags.trap_code() {
+                    sink.add_trap(tc);
+                }
+                sink.put4(enc_vldx_stx(
+                    OP_VSTX,
+                    reg_enc(*src),
+                    reg_enc(*base),
+                    reg_enc(*index),
+                ));
+            }
+            Inst::VecLoadRepl {
+                rd,
+                lane,
+                flags,
+                from,
+            } => {
+                let (base, offset) = emit_vec_mem_base(sink, state, from);
+                if let Some(tc) = flags.trap_code() {
+                    sink.add_trap(tc);
+                }
+                let (op, shift) = vec_load_repl_base(*lane);
+                let off = offset >> shift;
+                sink.put4(enc_vld_st(
+                    op,
+                    reg_enc(rd.to_reg()),
+                    reg_enc(base),
+                    off as u32,
+                ));
+            }
+            Inst::VecStoreLane {
+                to,
+                src,
+                lane,
+                idx,
+                flags,
+            } => {
+                let (base, offset) = emit_vec_mem_base(sink, state, to);
+                if let Some(tc) = flags.trap_code() {
+                    sink.add_trap(tc);
+                }
+                let (op, shift) = vec_store_lane_base(*lane);
+                let off = offset >> shift;
+                sink.put4(enc_vstelm(
+                    op,
+                    reg_enc(*src),
+                    reg_enc(base),
+                    off as u32,
+                    u32::from(*idx),
+                ));
+            }
+            Inst::VecConst { rd, constant } => {
+                let mem = AMode::Const(*constant);
+                emit_materialize_addr(sink, state, writable_spilltmp_reg(), &mem);
+                sink.put4(enc_vld_st(
+                    OP_VLD,
+                    reg_enc(rd.to_reg()),
+                    reg_enc(spilltmp_reg()),
+                    0,
+                ));
+            }
+            Inst::VecFCmp {
+                cond,
+                lane,
+                rd,
+                rs1,
+                rs2,
+            } => {
+                let (op, swap) = match cond {
+                    VecFCmpCond::Cugt => (vec_fcmp_base(VecFCmpCond::Cult, *lane), true),
+                    VecFCmpCond::Cuge => (vec_fcmp_base(VecFCmpCond::Cule, *lane), true),
+                    _ => (vec_fcmp_base(*cond, *lane), false),
+                };
+                let (a, b) = if swap { (*rs2, *rs1) } else { (*rs1, *rs2) };
+                sink.put4(enc_vvv(op, reg_enc(rd.to_reg()), reg_enc(a), reg_enc(b)));
+            }
         }
     }
 }
@@ -1119,22 +1471,25 @@ fn return_call_emit_impl<T>(
         )
     };
 
-    let mut clobber_offset = sp_to_fp_offset - 8;
+    // Restore the callee-saved registers, mirroring `gen_clobber_restore`.
+    let mut cur_offset: u32 = 0;
     for reg in state.frame_layout().clobbered_callee_saves.clone() {
         let rreg = reg.to_reg();
         let ty = match rreg.class() {
             regalloc2::RegClass::Int => I64,
             regalloc2::RegClass::Float => F64,
-            regalloc2::RegClass::Vector => unimplemented!("Vector clobber restores"),
+            regalloc2::RegClass::Vector => I8X16,
         };
+        cur_offset = align_to(cur_offset, ty.bytes());
+        let offset = sp_to_fp_offset - i64::from(cur_offset) - i64::from(ty.bytes());
         Inst::gen_load(
             reg.map(Reg::from),
-            AMode::SPOffset(clobber_offset),
+            AMode::SPOffset(offset),
             ty,
             MemFlagsData::trusted(),
         )
         .emit(sink, emit_info, state);
-        clobber_offset -= 8;
+        cur_offset += ty.bytes();
     }
 
     let setup_area_size = i64::from(state.frame_layout().setup_area_size);

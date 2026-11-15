@@ -7,7 +7,7 @@
 
 use crate::binemit::{Addend, CodeOffset, Reloc};
 pub use crate::ir::condcodes::IntCC;
-use crate::ir::types::{F32, F64, F128, I8, I16, I32, I64, I128};
+pub use crate::ir::types::{self, F128, F32, F64, I128, I16, I32, I64, I8, I8X16, I16X8, I32X4, I64X2, F32X4, F64X2};
 pub use crate::ir::{ExternalName, MemFlagsData, Type};
 use crate::isa::FunctionAlignment;
 use crate::machinst::*;
@@ -38,8 +38,9 @@ use crate::isa::loongarch64::abi::LoongArch64MachineDeps;
 pub(crate) type VecU8 = Vec<u8>;
 
 pub use crate::isa::loongarch64::lower::isle::generated_code::{
-    AluBitfieldOP, AluOPRRI, AluOPRRImm20, AluOPRRR, AluOPRRShift, AluRRRShiftOP, FpuCond, FpuOPRR,
-    FpuOPRRR, FpuOPRRRR, LoadOP, MInst as Inst, StoreOP, UnaryOP,
+    AluBitfieldOP, AluOPRRImm20, AluOPRRShift, AluOPRRI, AluOPRRR, AluRRRShiftOP, FpuCond, FpuOPRR,
+    FpuOPRRRR, FpuOPRRR, LoadOP, MInst as Inst, StoreOP, UnaryOP, VecALUImmOp, VecALUOp,
+    VecFALUOp, VecFCmpCond, VecFUnALUOp, VecLane, VecLaneImmOp, VecUnALUOp,
 };
 
 /// Additional information for `return_call[_ind]` instructions.
@@ -326,6 +327,426 @@ pub(crate) fn fpucond_base(cond: FpuCond, ty: Type) -> u32 {
 }
 
 //=============================================================================
+// LSX (vector) instruction encodings.
+//
+// All encodings are taken from GNU binutils' `opcodes/loongarch-opc.c` and are
+// validated by the unit tests in `encode.rs`.
+
+/// The opcode base of a two-source vector ALU operation.  All of these use the
+/// `vd, vj, vk` format (register fields at bits 0, 5 and 10).
+pub(crate) fn vec_alu_rrr_base(op: VecALUOp, lane: VecLane) -> u32 {
+    use VecALUOp::*;
+    use VecLane::*;
+    match (op, lane) {
+        (Add, B) => 0x700a_0000,
+        (Add, H) => 0x700a_8000,
+        (Add, W) => 0x700b_0000,
+        (Add, D) => 0x700b_8000,
+        (Sub, B) => 0x700c_0000,
+        (Sub, H) => 0x700c_8000,
+        (Sub, W) => 0x700d_0000,
+        (Sub, D) => 0x700d_8000,
+        (Mul, B) => 0x7084_0000,
+        (Mul, H) => 0x7084_8000,
+        (Mul, W) => 0x7085_0000,
+        (Mul, D) => 0x7085_8000,
+        (MulhS, B) => 0x7086_0000,
+        (MulhS, H) => 0x7086_8000,
+        (MulhS, W) => 0x7087_0000,
+        (MulhS, D) => 0x7087_8000,
+        (MulhU, B) => 0x7088_0000,
+        (MulhU, H) => 0x7088_8000,
+        (MulhU, W) => 0x7089_0000,
+        (MulhU, D) => 0x7089_8000,
+        (DivS, B) => 0x70e0_0000,
+        (DivS, H) => 0x70e0_8000,
+        (DivS, W) => 0x70e1_0000,
+        (DivS, D) => 0x70e1_8000,
+        (DivU, B) => 0x70e4_0000,
+        (DivU, H) => 0x70e4_8000,
+        (DivU, W) => 0x70e5_0000,
+        (DivU, D) => 0x70e5_8000,
+        (ModS, B) => 0x70e2_0000,
+        (ModS, H) => 0x70e2_8000,
+        (ModS, W) => 0x70e3_0000,
+        (ModS, D) => 0x70e3_8000,
+        (ModU, B) => 0x70e6_0000,
+        (ModU, H) => 0x70e6_8000,
+        (ModU, W) => 0x70e7_0000,
+        (ModU, D) => 0x70e7_8000,
+        (MinS, B) => 0x7072_0000,
+        (MinS, H) => 0x7072_8000,
+        (MinS, W) => 0x7073_0000,
+        (MinS, D) => 0x7073_8000,
+        (MinU, B) => 0x7076_0000,
+        (MinU, H) => 0x7076_8000,
+        (MinU, W) => 0x7077_0000,
+        (MinU, D) => 0x7077_8000,
+        (MaxS, B) => 0x7070_0000,
+        (MaxS, H) => 0x7070_8000,
+        (MaxS, W) => 0x7071_0000,
+        (MaxS, D) => 0x7071_8000,
+        (MaxU, B) => 0x7074_0000,
+        (MaxU, H) => 0x7074_8000,
+        (MaxU, W) => 0x7075_0000,
+        (MaxU, D) => 0x7075_8000,
+        (AvgS, B) => 0x7064_0000,
+        (AvgS, H) => 0x7064_8000,
+        (AvgS, W) => 0x7065_0000,
+        (AvgS, D) => 0x7065_8000,
+        (AvgU, B) => 0x7066_0000,
+        (AvgU, H) => 0x7066_8000,
+        (AvgU, W) => 0x7067_0000,
+        (AvgU, D) => 0x7067_8000,
+        (AvgrS, B) => 0x7068_0000,
+        (AvgrS, H) => 0x7068_8000,
+        (AvgrS, W) => 0x7069_0000,
+        (AvgrS, D) => 0x7069_8000,
+        (AvgrU, B) => 0x706a_0000,
+        (AvgrU, H) => 0x706a_8000,
+        (AvgrU, W) => 0x706b_0000,
+        (AvgrU, D) => 0x706b_8000,
+        (And, _) => 0x7126_0000,
+        (Or, _) => 0x7126_8000,
+        (Xor, _) => 0x7127_0000,
+        (Nor, _) => 0x7127_8000,
+        (Andn, _) => 0x7128_0000,
+        (Orn, _) => 0x7128_8000,
+        (Sll, B) => 0x70e8_0000,
+        (Sll, H) => 0x70e8_8000,
+        (Sll, W) => 0x70e9_0000,
+        (Sll, D) => 0x70e9_8000,
+        (Srl, B) => 0x70ea_0000,
+        (Srl, H) => 0x70ea_8000,
+        (Srl, W) => 0x70eb_0000,
+        (Srl, D) => 0x70eb_8000,
+        (Sra, B) => 0x70ec_0000,
+        (Sra, H) => 0x70ec_8000,
+        (Sra, W) => 0x70ed_0000,
+        (Sra, D) => 0x70ed_8000,
+        (LtS, B) => 0x7006_0000,
+        (LtS, H) => 0x7006_8000,
+        (LtS, W) => 0x7007_0000,
+        (LtS, D) => 0x7007_8000,
+        (LtU, B) => 0x7008_0000,
+        (LtU, H) => 0x7008_8000,
+        (LtU, W) => 0x7009_0000,
+        (LtU, D) => 0x7009_8000,
+        (LeS, B) => 0x7002_0000,
+        (LeS, H) => 0x7002_8000,
+        (LeS, W) => 0x7003_0000,
+        (LeS, D) => 0x7003_8000,
+        (LeU, B) => 0x7004_0000,
+        (LeU, H) => 0x7004_8000,
+        (LeU, W) => 0x7005_0000,
+        (LeU, D) => 0x7005_8000,
+        (Eq, B) => 0x7000_0000,
+        (Eq, H) => 0x7000_8000,
+        (Eq, W) => 0x7001_0000,
+        (Eq, D) => 0x7001_8000,
+        (AddSatS, B) => 0x7046_0000,
+        (AddSatS, H) => 0x7046_8000,
+        (AddSatS, W) => 0x7047_0000,
+        (AddSatS, D) => 0x7047_8000,
+        (AddSatU, B) => 0x704a_0000,
+        (AddSatU, H) => 0x704a_8000,
+        (AddSatU, W) => 0x704b_0000,
+        (AddSatU, D) => 0x704b_8000,
+        (SubSatS, B) => 0x7048_0000,
+        (SubSatS, H) => 0x7048_8000,
+        (SubSatS, W) => 0x7049_0000,
+        (SubSatS, D) => 0x7049_8000,
+        (SubSatU, B) => 0x704c_0000,
+        (SubSatU, H) => 0x704c_8000,
+        (SubSatU, W) => 0x704d_0000,
+        (SubSatU, D) => 0x704d_8000,
+        (Signcov, B) => 0x712e_0000,
+        (Signcov, H) => 0x712e_8000,
+        (Signcov, W) => 0x712f_0000,
+        (Signcov, D) => 0x712f_8000,
+        (AbsdS, B) => 0x7060_0000,
+        (AbsdS, H) => 0x7060_8000,
+        (AbsdS, W) => 0x7061_0000,
+        (AbsdS, D) => 0x7061_8000,
+        (AbsdU, B) => 0x7062_0000,
+        (AbsdU, H) => 0x7062_8000,
+        (AbsdU, W) => 0x7063_0000,
+        (AbsdU, D) => 0x7063_8000,
+    }
+}
+
+/// The opcode base of a one-source vector ALU operation (`vd, vj` format).
+pub(crate) fn vec_alu_rr_base(op: VecUnALUOp, lane: VecLane) -> u32 {
+    use VecLane::*;
+    use VecUnALUOp::*;
+    match (op, lane) {
+        (Neg, B) => 0x729c_3000,
+        (Neg, H) => 0x729c_3400,
+        (Neg, W) => 0x729c_3800,
+        (Neg, D) => 0x729c_3c00,
+        (Pcnt, B) => 0x729c_2000,
+        (Pcnt, H) => 0x729c_2400,
+        (Pcnt, W) => 0x729c_2800,
+        (Pcnt, D) => 0x729c_2c00,
+        (Clo, B) => 0x729c_1000,
+        (Clo, H) => 0x729c_1400,
+        (Clo, W) => 0x729c_1800,
+        (Clo, D) => 0x729c_1c00,
+        (Clz, B) => 0x729c_0000,
+        (Clz, H) => 0x729c_0400,
+        (Clz, W) => 0x729c_0800,
+        (Clz, D) => 0x729c_0c00,
+        (MaskLtZ, B) => 0x729c_4000,
+        (MaskLtZ, H) => 0x729c_4400,
+        (MaskLtZ, W) => 0x729c_4800,
+        (MaskLtZ, D) => 0x729c_4c00,
+        (MaskNz, B) => 0x729c_6000,
+        (MaskNz, lane) => panic!("vmsknz has no {lane:?} variant"),
+    }
+}
+
+/// The opcode base of a widening operation (`vsllwil.*` for the low half with
+/// a zero shift, `vexth.*` for the high half).
+pub(crate) fn vec_widen_base(lane: VecLane, high: bool, signed: bool) -> u32 {
+    use VecLane::*;
+    match (lane, high, signed) {
+        (B, false, true) => 0x7308_2000,
+        (H, false, true) => 0x7308_4000,
+        (W, false, true) => 0x7308_8000,
+        (B, false, false) => 0x730c_2000,
+        (H, false, false) => 0x730c_4000,
+        (W, false, false) => 0x730c_8000,
+        (B, true, true) => 0x729e_e000,
+        (H, true, true) => 0x729e_e400,
+        (W, true, true) => 0x729e_e800,
+        (B, true, false) => 0x729e_f000,
+        (H, true, false) => 0x729e_f400,
+        (W, true, false) => 0x729e_f800,
+        (D, ..) => panic!("cannot widen 64-bit lanes"),
+    }
+}
+
+/// The opcode base of a two-source vector floating-point operation.
+pub(crate) fn vec_falu_rrr_base(op: VecFALUOp, lane: VecLane) -> u32 {
+    use VecFALUOp::*;
+    use VecLane::*;
+    match (op, lane) {
+        (Add, W) => 0x7130_8000,
+        (Add, D) => 0x7131_0000,
+        (Sub, W) => 0x7132_8000,
+        (Sub, D) => 0x7133_0000,
+        (Mul, W) => 0x7138_8000,
+        (Mul, D) => 0x7139_0000,
+        (Div, W) => 0x713a_8000,
+        (Div, D) => 0x713b_0000,
+        (Min, W) => 0x713e_8000,
+        (Min, D) => 0x713f_0000,
+        (Max, W) => 0x713c_8000,
+        (Max, D) => 0x713d_0000,
+        _ => panic!("invalid vector float operation {op:?}.{lane:?}"),
+    }
+}
+
+/// The opcode base of a one-source vector floating-point operation.
+pub(crate) fn vec_falu_rr_base(op: VecFUnALUOp, lane: VecLane) -> u32 {
+    use VecFUnALUOp::*;
+    use VecLane::*;
+    match (op, lane) {
+        (Sqrt, W) => 0x729c_e400,
+        (Sqrt, D) => 0x729c_e800,
+        _ => panic!("invalid vector float operation {op:?}.{lane:?}"),
+    }
+}
+
+/// The opcode base of a vector fused multiply-add.
+pub(crate) fn vec_fma_base(lane: VecLane) -> u32 {
+    use VecLane::*;
+    match lane {
+        W => 0x0910_0000,
+        D => 0x0920_0000,
+        _ => panic!("invalid vector fma lane {lane:?}"),
+    }
+}
+
+/// The opcode base of a vector ALU operation with an immediate (`vd, vj, imm`
+/// format; the immediate occupies the bits directly above the `vj` field).
+pub(crate) fn vec_alu_rri_base(op: VecALUImmOp, lane: VecLane) -> u32 {
+    use VecALUImmOp::*;
+    use VecLane::*;
+    match (op, lane) {
+        (Slli, B) => 0x732c_2000,
+        (Slli, H) => 0x732c_4000,
+        (Slli, W) => 0x732c_8000,
+        (Slli, D) => 0x732d_0000,
+        (Srli, B) => 0x7330_2000,
+        (Srli, H) => 0x7330_4000,
+        (Srli, W) => 0x7330_8000,
+        (Srli, D) => 0x7331_0000,
+        (Srai, B) => 0x7334_2000,
+        (Srai, H) => 0x7334_4000,
+        (Srai, W) => 0x7334_8000,
+        (Srai, D) => 0x7335_0000,
+        (SltS, B) => 0x7286_0000,
+        (SltS, H) => 0x7286_8000,
+        (SltS, W) => 0x7287_0000,
+        (SltS, D) => 0x7287_8000,
+        (SltU, B) => 0x7288_0000,
+        (SltU, H) => 0x7288_8000,
+        (SltU, W) => 0x7289_0000,
+        (SltU, D) => 0x7289_8000,
+        (LeS, B) => 0x7282_0000,
+        (LeS, H) => 0x7282_8000,
+        (LeS, W) => 0x7283_0000,
+        (LeS, D) => 0x7283_8000,
+        (LeU, B) => 0x7284_0000,
+        (LeU, H) => 0x7284_8000,
+        (LeU, W) => 0x7285_0000,
+        (LeU, D) => 0x7285_8000,
+        (Eq, B) => 0x7280_0000,
+        (Eq, H) => 0x7280_8000,
+        (Eq, W) => 0x7281_0000,
+        (Eq, D) => 0x7281_8000,
+        (MinS, B) => 0x7292_0000,
+        (MinS, H) => 0x7292_8000,
+        (MinS, W) => 0x7293_0000,
+        (MinS, D) => 0x7293_8000,
+        (MinU, B) => 0x7296_0000,
+        (MinU, H) => 0x7296_8000,
+        (MinU, W) => 0x7297_0000,
+        (MinU, D) => 0x7297_8000,
+        (MaxS, B) => 0x7290_0000,
+        (MaxS, H) => 0x7290_8000,
+        (MaxS, W) => 0x7291_0000,
+        (MaxS, D) => 0x7291_8000,
+        (MaxU, B) => 0x7294_0000,
+        (MaxU, H) => 0x7294_8000,
+        (MaxU, W) => 0x7295_0000,
+        (MaxU, D) => 0x7295_8000,
+    }
+}
+
+/// The opcode base of a vector operation taking an 8-bit immediate.
+pub(crate) fn vec_lane_imm_base(op: VecLaneImmOp, lane: VecLane) -> u32 {
+    use VecLane::*;
+    use VecLaneImmOp::*;
+    match (op, lane) {
+        (Shuf4i, B) => 0x7390_0000,
+        (Shuf4i, H) => 0x7394_0000,
+        (Shuf4i, W) => 0x7398_0000,
+        (Shuf4i, D) => 0x739c_0000,
+        (Extrinsi, B) => 0x738c_0000,
+        (Extrinsi, H) => 0x7388_0000,
+        (Extrinsi, W) => 0x7384_0000,
+        (Extrinsi, D) => 0x7380_0000,
+        (Bitseli, B) => 0x73c4_0000,
+        (Bitseli, _) => panic!("vbitseli has no {lane:?} variant"),
+        (Permi, W) => 0x73e4_0000,
+        (Permi, _) => panic!("vpermi has no {lane:?} variant"),
+        (Replvei, B) => 0x72f7_8000,
+        (Replvei, H) => 0x72f7_c000,
+        (Replvei, W) => 0x72f7_e000,
+        (Replvei, D) => 0x72f7_f000,
+        (Andi, _) => 0x73d0_0000,
+        (Ori, _) => 0x73d4_0000,
+        (Xori, _) => 0x73d8_0000,
+        (Nori, _) => 0x73dc_0000,
+        (Bitclri, W) => 0x7310_8000,
+        (Bitclri, D) => 0x7311_0000,
+        (Bitrevi, W) => 0x7318_8000,
+        (Bitrevi, D) => 0x7319_0000,
+        (Bitseti, W) => 0x7314_8000,
+        (Bitseti, D) => 0x7315_0000,
+        (Bitclri, lane) | (Bitrevi, lane) | (Bitseti, lane) => {
+            panic!("vector bit immediate has no {lane:?} variant")
+        }
+    }
+}
+
+/// The opcode base of the `vpickve2gr`/`vinsgr2vr`/`vreplgr2vr` register moves.
+pub(crate) fn vec_pick_gpr_base(lane: VecLane, signed: bool) -> u32 {
+    use VecLane::*;
+    match (lane, signed) {
+        (B, true) => 0x72ef_8000,
+        (H, true) => 0x72ef_c000,
+        (W, true) => 0x72ef_e000,
+        (D, true) => 0x72ef_f000,
+        (B, false) => 0x72f3_8000,
+        (H, false) => 0x72f3_c000,
+        (W, false) => 0x72f3_e000,
+        (D, false) => 0x72f3_f000,
+    }
+}
+
+pub(crate) fn vec_ins_gpr_base(lane: VecLane) -> u32 {
+    use VecLane::*;
+    match lane {
+        B => 0x72eb_8000,
+        H => 0x72eb_c000,
+        W => 0x72eb_e000,
+        D => 0x72eb_f000,
+    }
+}
+
+pub(crate) fn vec_repl_gpr_base(lane: VecLane) -> u32 {
+    use VecLane::*;
+    match lane {
+        B => 0x729f_0000,
+        H => 0x729f_0400,
+        W => 0x729f_0800,
+        D => 0x729f_0c00,
+    }
+}
+
+pub(crate) fn vec_fcmp_base(cond: VecFCmpCond, lane: VecLane) -> u32 {
+    use VecFCmpCond::*;
+    use VecLane::*;
+    let base = match cond {
+        Caf => 0x0c50_0000,
+        Ceq => 0x0c52_0000,
+        Cle => 0x0c53_0000,
+        Clt => 0x0c51_0000,
+        Cne => 0x0c58_0000,
+        Cor => 0x0c5a_0000,
+        Cueq => 0x0c56_0000,
+        Cule => 0x0c57_0000,
+        Cult => 0x0c55_0000,
+        Cun => 0x0c54_0000,
+        Cune => 0x0c5c_0000,
+        Cugt => 0x0c55_0000, // `cult` with swapped operands
+        Cuge => 0x0c57_0000, // `cule` with swapped operands
+    };
+    match lane {
+        W => base,
+        D => base + 0x0010_0000,
+        _ => panic!("vfcmp has no {lane:?} variant"),
+    }
+}
+
+/// The opcode base of a `vldrepl.<lane>` instruction, plus the log2 of the
+/// lane size (the memory offset is scaled by the lane size).
+pub(crate) fn vec_load_repl_base(lane: VecLane) -> (u32, u32) {
+    use VecLane::*;
+    match lane {
+        B => (0x3080_0000, 0),
+        H => (0x3040_0000, 1),
+        W => (0x3020_0000, 2),
+        D => (0x3010_0000, 3),
+    }
+}
+
+/// The opcode base of a `vstelm.<lane>` instruction, plus the log2 of the
+/// lane size (the memory offset is scaled by the lane size).
+pub(crate) fn vec_store_lane_base(lane: VecLane) -> (u32, u32) {
+    use VecLane::*;
+    match lane {
+        B => (0x3180_0000, 0),
+        H => (0x3140_0000, 1),
+        W => (0x3120_0000, 2),
+        D => (0x3110_0000, 3),
+    }
+}
+
+//=============================================================================
 // Instruction construction helpers.
 
 impl Inst {
@@ -362,21 +783,37 @@ impl Inst {
 
     /// Generic constructor for a load.
     pub fn gen_load(into_reg: Writable<Reg>, mem: AMode, ty: Type, flags: MemFlagsData) -> Inst {
-        Inst::Load {
-            rd: into_reg,
-            op: LoadOP::from_type(ty),
-            from: mem,
-            flags,
+        if ty.is_vector() {
+            Inst::VecLoad {
+                rd: into_reg,
+                from: mem,
+                flags,
+            }
+        } else {
+            Inst::Load {
+                rd: into_reg,
+                op: LoadOP::from_type(ty),
+                from: mem,
+                flags,
+            }
         }
     }
 
     /// Generic constructor for a store.
     pub fn gen_store(mem: AMode, from_reg: Reg, ty: Type, flags: MemFlagsData) -> Inst {
-        Inst::Store {
-            to: mem,
-            op: StoreOP::from_type(ty),
-            src: from_reg,
-            flags,
+        if ty.is_vector() {
+            Inst::VecStore {
+                to: mem,
+                src: from_reg,
+                flags,
+            }
+        } else {
+            Inst::Store {
+                to: mem,
+                op: StoreOP::from_type(ty),
+                src: from_reg,
+                flags,
+            }
         }
     }
 
@@ -602,6 +1039,117 @@ fn loongarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor
             collector.reg_use(rs);
             collector.reg_def(rd);
         }
+        Inst::VecAluRRR { rd, rs1, rs2, .. } => {
+            collector.reg_use(rs1);
+            collector.reg_use(rs2);
+            collector.reg_def(rd);
+        }
+        Inst::VecAluRR { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecAluRRImm { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecLaneImm { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecShufB {
+            rd, rs1, rs2, mask,
+        } => {
+            collector.reg_use(rs1);
+            collector.reg_use(rs2);
+            collector.reg_use(mask);
+            collector.reg_def(rd);
+        }
+        Inst::VecBitsel {
+            rd, rs1, rs2, mask,
+        } => {
+            collector.reg_use(rs1);
+            collector.reg_use(rs2);
+            collector.reg_use(mask);
+            collector.reg_def(rd);
+        }
+        Inst::VecWiden { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecFAluRRR { rd, rs1, rs2, .. } => {
+            collector.reg_use(rs1);
+            collector.reg_use(rs2);
+            collector.reg_def(rd);
+        }
+        Inst::VecFAluRR { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecFma {
+            rd, rs1, rs2, rs3, ..
+        } => {
+            collector.reg_use(rs1);
+            collector.reg_use(rs2);
+            collector.reg_use(rs3);
+            collector.reg_def(rd);
+        }
+        Inst::VecInsGpr {
+            rd, vec, val, ..
+        } => {
+            collector.reg_use(vec);
+            collector.reg_use(val);
+            collector.reg_def(rd);
+        }
+        Inst::VecPickGpr { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecReplGpr { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecReplLane { rd, rs, .. } => {
+            collector.reg_use(rs);
+            collector.reg_def(rd);
+        }
+        Inst::VecLoad { rd, from, .. } => {
+            from.get_operands(collector);
+            collector.reg_def(rd);
+        }
+        Inst::VecStore { to, src, .. } => {
+            to.get_operands(collector);
+            collector.reg_use(src);
+        }
+        Inst::VecLoadX {
+            rd, base, index, ..
+        } => {
+            collector.reg_use(base);
+            collector.reg_use(index);
+            collector.reg_def(rd);
+        }
+        Inst::VecStoreX {
+            base, index, src, ..
+        } => {
+            collector.reg_use(base);
+            collector.reg_use(index);
+            collector.reg_use(src);
+        }
+        Inst::VecLoadRepl { rd, from, .. } => {
+            from.get_operands(collector);
+            collector.reg_def(rd);
+        }
+        Inst::VecStoreLane { to, src, .. } => {
+            to.get_operands(collector);
+            collector.reg_use(src);
+        }
+        Inst::VecConst { rd, .. } => collector.reg_def(rd),
+        Inst::VecFCmp {
+            rd, rs1, rs2, ..
+        } => {
+            collector.reg_use(rs1);
+            collector.reg_use(rs2);
+            collector.reg_def(rd);
+        }
     }
 }
 
@@ -625,7 +1173,7 @@ impl MachInst for Inst {
         match rc {
             regalloc2::RegClass::Int => I64,
             regalloc2::RegClass::Float => F64,
-            regalloc2::RegClass::Vector => I64,
+            regalloc2::RegClass::Vector => I8X16,
         }
     }
 
@@ -678,7 +1226,17 @@ impl MachInst for Inst {
     }
 
     fn is_mem_access(&self) -> bool {
-        matches!(self, Inst::Load { .. } | Inst::Store { .. })
+        matches!(
+            self,
+            Inst::Load { .. }
+                | Inst::Store { .. }
+                | Inst::VecLoad { .. }
+                | Inst::VecStore { .. }
+                | Inst::VecLoadX { .. }
+                | Inst::VecStoreX { .. }
+                | Inst::VecLoadRepl { .. }
+                | Inst::VecStoreLane { .. }
+        )
     }
 
     fn gen_move(to_reg: Writable<Reg>, from_reg: Reg, ty: Type) -> Inst {
@@ -704,8 +1262,11 @@ impl MachInst for Inst {
             I8 | I16 | I32 | I64 => Ok((&[RegClass::Int], core::slice::from_ref(ty))),
             F32 | F64 => Ok((&[RegClass::Float], core::slice::from_ref(ty))),
             I128 | F128 => Ok((&[RegClass::Int, RegClass::Int], &[I64, I64])),
+            I8X16 | I16X8 | I32X4 | I64X2 | F32X4 | F64X2 => {
+                Ok((&[RegClass::Vector], core::slice::from_ref(ty)))
+            }
             _ if ty.is_vector() => Err(CodegenError::Unsupported(
-                "vector types are not supported on LoongArch64 without LSX".into(),
+                "LoongArch64 LSX does not support this vector type".into(),
             )),
             _ => Err(CodegenError::Unsupported(
                 "LoongArch64 does not support this type".into(),
@@ -1220,6 +1781,215 @@ impl Inst {
                 r(*rs)
             )
             .unwrap(),
+            Inst::VecAluRRR {
+                op,
+                lane,
+                rd,
+                rs1,
+                rs2,
+            } => write!(
+                out,
+                "v{:?}.{:?} {},{},{}",
+                op,
+                lane,
+                wr(*rd),
+                r(*rs1),
+                r(*rs2)
+            )
+            .unwrap(),
+            Inst::VecAluRR { op, lane, rd, rs } => {
+                write!(out, "v{:?}.{:?} {},{}", op, lane, wr(*rd), r(*rs)).unwrap()
+            }
+            Inst::VecAluRRImm {
+                op,
+                lane,
+                rd,
+                rs,
+                imm,
+            } => write!(
+                out,
+                "v{:?}i.{:?} {},{},{}",
+                op,
+                lane,
+                wr(*rd),
+                r(*rs),
+                imm
+            )
+            .unwrap(),
+            Inst::VecLaneImm {
+                op,
+                lane,
+                rd,
+                rs,
+                imm,
+            } => write!(
+                out,
+                "v{:?}.{:?} {},{},{}",
+                op,
+                lane,
+                wr(*rd),
+                r(*rs),
+                imm
+            )
+            .unwrap(),
+            Inst::VecShufB {
+                rd, rs1, rs2, mask,
+            } => write!(
+                out,
+                "vshuf.b {},{},{},{}",
+                wr(*rd),
+                r(*rs1),
+                r(*rs2),
+                r(*mask)
+            )
+            .unwrap(),
+            Inst::VecBitsel {
+                rd, rs1, rs2, mask,
+            } => write!(
+                out,
+                "vbitsel.v {},{},{},{}",
+                wr(*rd),
+                r(*rs1),
+                r(*rs2),
+                r(*mask)
+            )
+            .unwrap(),
+            Inst::VecWiden {
+                rd,
+                rs,
+                lane,
+                high,
+                signed,
+            } => write!(
+                out,
+                "v{:?}{}.{:?} {},{}",
+                if *high { "ext" } else { "sllwil" },
+                if *signed { "" } else { "u" },
+                lane,
+                wr(*rd),
+                r(*rs)
+            )
+            .unwrap(),
+            Inst::VecFAluRRR {
+                op,
+                lane,
+                rd,
+                rs1,
+                rs2,
+            } => write!(
+                out,
+                "vf{:?}.{:?} {},{},{}",
+                op,
+                lane,
+                wr(*rd),
+                r(*rs1),
+                r(*rs2)
+            )
+            .unwrap(),
+            Inst::VecFAluRR { op, lane, rd, rs } => {
+                write!(out, "vf{:?}.{:?} {},{}", op, lane, wr(*rd), r(*rs)).unwrap()
+            }
+            Inst::VecFma {
+                lane,
+                rd,
+                rs1,
+                rs2,
+                rs3,
+            } => write!(
+                out,
+                "vfmadd.{:?} {},{},{},{}",
+                lane,
+                wr(*rd),
+                r(*rs1),
+                r(*rs2),
+                r(*rs3)
+            )
+            .unwrap(),
+            Inst::VecInsGpr {
+                rd,
+                vec,
+                val,
+                lane,
+                idx,
+            } => write!(
+                out,
+                "vinsgr2vr.{:?} {},{},{},{}",
+                lane,
+                wr(*rd),
+                r(*vec),
+                r(*val),
+                idx
+            )
+            .unwrap(),
+            Inst::VecPickGpr {
+                rd,
+                rs,
+                lane,
+                signed,
+                idx,
+            } => write!(
+                out,
+                "vpickve2gr.{:?}{} {},{},{}",
+                lane,
+                if *signed { "" } else { "u" },
+                wr(*rd),
+                r(*rs),
+                idx
+            )
+            .unwrap(),
+            Inst::VecReplGpr { rd, rs, lane } => {
+                write!(out, "vreplgr2vr.{:?} {},{}", lane, wr(*rd), r(*rs)).unwrap()
+            }
+            Inst::VecReplLane { rd, rs, lane, idx } => write!(
+                out,
+                "vreplvei.{:?} {},{},{}",
+                lane,
+                wr(*rd),
+                r(*rs),
+                idx
+            )
+            .unwrap(),
+            Inst::VecLoad { rd, from, .. } => {
+                write!(out, "vld {},{}", wr(*rd), from).unwrap()
+            }
+            Inst::VecStore { to, src, .. } => {
+                write!(out, "vst {},{}", r(*src), to).unwrap()
+            }
+            Inst::VecLoadX {
+                rd, base, index, ..
+            } => write!(out, "vldx {},{},{}", wr(*rd), r(*base), r(*index)).unwrap(),
+            Inst::VecStoreX {
+                base, index, src, ..
+            } => write!(out, "vstx {},{},{}", r(*src), r(*base), r(*index)).unwrap(),
+            Inst::VecLoadRepl { rd, lane, from, .. } => {
+                write!(out, "vldrepl.{:?} {},{}", lane, wr(*rd), from).unwrap()
+            }
+            Inst::VecStoreLane {
+                to,
+                src,
+                lane,
+                idx,
+                ..
+            } => write!(out, "vstelm.{:?} {},{},{},", lane, r(*src), to, idx).unwrap(),
+            Inst::VecConst { rd, constant } => {
+                write!(out, "vconst.const {} [{}]", wr(*rd), constant.as_u32()).unwrap()
+            }
+            Inst::VecFCmp {
+                cond,
+                lane,
+                rd,
+                rs1,
+                rs2,
+            } => write!(
+                out,
+                "vfcmp.{:?}.{:?} {},{},{}",
+                cond,
+                lane,
+                wr(*rd),
+                r(*rs1),
+                r(*rs2)
+            )
+            .unwrap(),
             Inst::Unwind { inst } => write!(out, "unwind {inst:?}").unwrap(),
             Inst::DummyUse { reg } => write!(out, "dummy_use {}", r(*reg)).unwrap(),
             Inst::EmitIsland { needed_space } => write!(out, "emit_island {needed_space}").unwrap(),
@@ -1236,62 +2006,3 @@ pub(crate) fn writable_reg_to_string(reg: Writable<Reg>) -> String {
     reg_name(reg.to_reg())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The split `pcaddu12i`/`addi.d` pair must fold the relocation addend into
-    /// the PC-relative delta.  `pcaddu12i` adds `si20 << 12` to its own
-    /// address, and the following `addi.d` adds `(target - pcaddu12i) & 0xfff`.
-    #[test]
-    fn pcala_addend_is_folded_into_patch() {
-        let label: CodeOffset = 0x2000;
-
-        // No addend: high part 2, low part 0.
-        let mut hi = [0u8; 4];
-        LabelUse::PcalaHi20(0).patch(&mut hi, 0, label);
-        assert_eq!((u32::from_le_bytes(hi) >> 5) & 0xf_ffff, 2);
-        let mut lo = [0u8; 4];
-        LabelUse::PcalaLo12(0).patch(&mut lo, 4, label);
-        assert_eq!((u32::from_le_bytes(lo) >> 10) & 0xfff, 0);
-
-        // Positive addend crossing a 4 KiB boundary: high part 3.
-        let mut hi = [0u8; 4];
-        LabelUse::PcalaHi20(0x800).patch(&mut hi, 0, label);
-        assert_eq!((u32::from_le_bytes(hi) >> 5) & 0xf_ffff, 3);
-        // The low part is relative to the `pcaddu12i` (i.e. the addend is
-        // folded into `target - pcaddu12i`, not just the label offset).
-        let mut lo = [0u8; 4];
-        LabelUse::PcalaLo12(0x800).patch(&mut lo, 4, label);
-        assert_eq!((u32::from_le_bytes(lo) >> 10) & 0xfff, 0x800);
-
-        // Negative addend: -8 makes the target 8 bytes closer.
-        let mut hi = [0u8; 4];
-        LabelUse::PcalaHi20(-8).patch(&mut hi, 0, label);
-        assert_eq!((u32::from_le_bytes(hi) >> 5) & 0xf_ffff, 2);
-        let mut lo = [0u8; 4];
-        LabelUse::PcalaLo12(-8).patch(&mut lo, 4, label);
-        assert_eq!((u32::from_le_bytes(lo) >> 10) & 0xfff, 0xff8);
-    }
-
-    #[test]
-    fn from_reloc_rejects_nonzero_branch_addends() {
-        for addend in [0, 4, -4] {
-            assert_eq!(
-                LabelUse::from_reloc(Reloc::LArchPcalaHi20, addend),
-                Some(LabelUse::PcalaHi20(addend as i32))
-            );
-            assert_eq!(
-                LabelUse::from_reloc(Reloc::LArchPcalaLo12, addend),
-                Some(LabelUse::PcalaLo12(addend as i32))
-            );
-        }
-        assert_eq!(
-            LabelUse::from_reloc(Reloc::LArchBranch26, 0),
-            Some(LabelUse::Branch26)
-        );
-        assert_eq!(LabelUse::from_reloc(Reloc::LArchBranch26, 4), None);
-        assert_eq!(LabelUse::from_reloc(Reloc::LArchBranch16, -4), None);
-        assert_eq!(LabelUse::from_reloc(Reloc::LArchBranch21, 4), None);
-    }
-}

@@ -191,3 +191,31 @@ pub fn writable_f_reg(enc: usize) -> Writable<Reg> {
 pub const fn pf_reg(enc: usize) -> PReg {
     PReg::new(enc, RegClass::Float)
 }
+
+//=============================================================================
+// Vector (LSX) registers.
+//
+// The LSX vector registers `$vr0`-`$vr31` alias the floating-point registers:
+// `$vrN` is the full 128-bit view of `$fN`.  Only the low 64 bits of
+// `$f24`-`$f31` (i.e. `$vr24`-`$vr31`) are preserved across calls by the
+// LP64D ABI, so those registers can only ever hold vector values that do not
+// need to be preserved across a call.  We simply never allocate them for
+// vector values.
+
+/// A vector register.
+#[inline]
+pub fn v_reg(enc: usize) -> Reg {
+    let p_reg = PReg::new(enc, RegClass::Vector);
+    let v_reg = VReg::new(p_reg.index(), p_reg.class());
+    Reg::from(v_reg)
+}
+
+#[inline]
+pub fn writable_v_reg(enc: usize) -> Writable<Reg> {
+    Writable::from_reg(v_reg(enc))
+}
+
+#[inline]
+pub const fn pv_reg(enc: usize) -> PReg {
+    PReg::new(enc, RegClass::Vector)
+}

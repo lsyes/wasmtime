@@ -285,6 +285,25 @@ impl generated_code::Context for LoongArch64IsleContext<'_, '_, MInst, LoongArch
         });
     }
 
+    fn vec_shuffle_const(&mut self, mask: u128) -> VCodeConstant {
+        let mut bytes = mask.to_le_bytes();
+        for b in bytes.iter_mut() {
+            // wasm: 0..16 selects the first vector, 16..32 the second.
+            let src_first = *b < 16;
+            let idx = *b & 0xf;
+            *b = idx | if src_first { 0x10 } else { 0 };
+        }
+        self.lower_ctx
+            .use_constant(VCodeConstantData::Generated(bytes.as_slice().into()))
+    }
+
+    fn ty_float_vec128(&mut self, ty: Type) -> Option<Type> {
+        match ty {
+            F32X4 | F64X2 => Some(ty),
+            _ => None,
+        }
+    }
+
     fn zero_reg(&mut self) -> Reg {
         zero_reg()
     }

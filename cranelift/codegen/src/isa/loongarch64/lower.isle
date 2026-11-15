@@ -1113,3 +1113,377 @@
 (rule (lower (get_exception_handler_address _ block (u64_from_imm64 idx)))
   (let ((succ_label MachLabel (block_exn_successor_label block idx)))
     (value_reg (loa_label_address succ_label))))
+
+;;;; Rules for `vconst` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (vconst ty (u128_from_constant n)))
+  (value_reg (vec_const ty (emit_u128_le_const n))))
+
+;;;; Rules for `splat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; A vector splat of a scalar: replicate the scalar to all lanes.  Only the low
+;; bits of the scalar register are used by the narrower lane widths.
+(rule 12 (lower (splat $F32X4 x))
+  (value_reg (vec_repl_gpr (VecLane.W) (loa_bitcast (put_in_reg x) $F32 $I32))))
+
+(rule 12 (lower (splat $F64X2 x))
+  (value_reg (vec_repl_gpr (VecLane.D) (loa_bitcast (put_in_reg x) $F64 $I64))))
+
+(rule 10 (lower (splat ty @ (ty_vec128 _) x))
+  (value_reg (vec_repl_gpr (vec_lane ty) (put_in_reg x))))
+
+;;;; Rules for `scalar_to_vector` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 12 (lower (scalar_to_vector $F32X4 x))
+  (let ((zero Reg (vec_repl_gpr (VecLane.D) (zero_reg))))
+    (value_reg (vec_ins_lane (VecLane.W) zero (loa_bitcast (put_in_reg x) $F32 $I32) 0))))
+
+(rule 12 (lower (scalar_to_vector $F64X2 x))
+  (let ((zero Reg (vec_repl_gpr (VecLane.D) (zero_reg))))
+    (value_reg (vec_ins_lane (VecLane.D) zero (loa_bitcast (put_in_reg x) $F64 $I64) 0))))
+
+(rule 10 (lower (scalar_to_vector ty @ (ty_vec128 _) x))
+  (let ((zero Reg (vec_repl_gpr (VecLane.D) (zero_reg))))
+    (value_reg (vec_ins_lane (vec_lane ty) zero (put_in_reg x) 0))))
+
+;;;; Rules for bitwise operations on vectors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (band ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.And) (VecLane.B) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (bor ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.Or) (VecLane.B) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (bxor ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.Xor) (VecLane.B) (put_in_reg x) (put_in_reg y))))
+
+;; `x & !y` maps directly to `vandn.v` (which computes `!vj & vk`, hence the
+;; swapped operands).
+(rule band_not_vec_right 13 (lower (band ty @ (ty_vec128 _) x (bnot _ y)))
+  (value_reg (vec_alu_rrr (VecALUOp.Andn) (VecLane.B) (put_in_reg y) (put_in_reg x))))
+
+(rule band_not_vec_left 12 (lower (band ty @ (ty_vec128 _) (bnot _ y) x))
+  (value_reg (vec_alu_rrr (VecALUOp.Andn) (VecLane.B) (put_in_reg y) (put_in_reg x))))
+
+(rule 10 (lower (bnot ty @ (ty_vec128 _) x))
+  (value_reg (vec_alu_rrr (VecALUOp.Nor) (VecLane.B) (put_in_reg x) (put_in_reg x))))
+
+;; `bitselect(c, x, y) = (x & c) | (y & !c)`.
+(rule 10 (lower (bitselect ty @ (ty_vec128 _) c x y))
+  (value_reg (vec_bitsel (put_in_reg y) (put_in_reg x) (put_in_reg c))))
+
+;;;; Rules for integer vector arithmetic ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (iadd ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.Add) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (isub ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.Sub) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (imul ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.Mul) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (ineg ty @ (ty_vec128 _) x))
+  (value_reg (vec_alu_rr (VecUnALUOp.Neg) (vec_lane ty) (put_in_reg x))))
+
+;; `abs(x) = max(x, -x)`; this matches the wrapping semantics of the lane
+;; absolute value (in particular `abs(INT_MIN) == INT_MIN`).
+(rule 10 (lower (iabs ty @ (ty_vec128 _) x))
+  (let ((neg Reg (vec_alu_rr (VecUnALUOp.Neg) (vec_lane ty) (put_in_reg x))))
+    (value_reg (vec_alu_rrr (VecALUOp.MaxS) (vec_lane ty) (put_in_reg x) neg))))
+
+(rule 10 (lower (smin ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.MinS) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (umin ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.MinU) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (smax ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.MaxS) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (umax ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.MaxU) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (avg_round ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.AvgrU) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (uadd_sat ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.AddSatU) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (sadd_sat ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.AddSatS) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (usub_sat ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.SubSatU) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (ssub_sat ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.SubSatS) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+;; Integer division and remainder exist for all lane widths on LSX.
+(rule 10 (lower (sdiv ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.DivS) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (udiv ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.DivU) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (srem ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.ModS) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (urem ty @ (ty_vec128 _) x y))
+  (value_reg (vec_alu_rrr (VecALUOp.ModU) (vec_lane ty) (put_in_reg x) (put_in_reg y))))
+
+;;;; Rules for vector shifts ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; A shift whose amount is a scalar: splat it first.  LSX per-lane shifts use
+;; only the low `log2(lane width)` bits of each lane, which exactly matches the
+;; CLIF/wasm "shift amount is masked to the lane size" semantics.
+(decl vec_shift_amount (VecLane Value) Reg)
+(rule 0 (vec_shift_amount lane x @ (value_type (fits_in_64 _)))
+  (vec_repl_gpr lane (put_in_reg x)))
+(rule 1 (vec_shift_amount lane x @ (value_type (ty_vec128 _)))
+  (put_in_reg x))
+
+(rule 10 (lower (ishl ty @ (ty_vec128 _) x y))
+  (let ((l VecLane (vec_lane ty)))
+    (value_reg (vec_alu_rrr (VecALUOp.Sll) l (put_in_reg x) (vec_shift_amount l y)))))
+
+(rule 10 (lower (ushr ty @ (ty_vec128 _) x y))
+  (let ((l VecLane (vec_lane ty)))
+    (value_reg (vec_alu_rrr (VecALUOp.Srl) l (put_in_reg x) (vec_shift_amount l y)))))
+
+(rule 10 (lower (sshr ty @ (ty_vec128 _) x y))
+  (let ((l VecLane (vec_lane ty)))
+    (value_reg (vec_alu_rrr (VecALUOp.Sra) l (put_in_reg x) (vec_shift_amount l y)))))
+
+;;;; Rules for vector comparisons ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; LSX integer comparisons produce an all-ones/all-zeros lane mask, which is
+;; exactly the CLIF vector comparison result.  Swapping the operands gives the
+;; opposite direction for `gt`/`ge`.
+(decl vec_icmp (IntCC Type Reg Reg) Reg)
+(rule 0 (vec_icmp (IntCC.Equal) ty x y)
+  (vec_alu_rrr (VecALUOp.Eq) (vec_lane ty) x y))
+(rule 1 (vec_icmp (IntCC.NotEqual) ty x y)
+  (let ((eq Reg (vec_alu_rrr (VecALUOp.Eq) (vec_lane ty) x y)))
+    (vec_alu_rrr (VecALUOp.Nor) (VecLane.B) eq eq)))
+(rule 2 (vec_icmp (IntCC.SignedLessThan) ty x y)
+  (vec_alu_rrr (VecALUOp.LtS) (vec_lane ty) x y))
+(rule 3 (vec_icmp (IntCC.SignedGreaterThan) ty x y)
+  (vec_alu_rrr (VecALUOp.LtS) (vec_lane ty) y x))
+(rule 4 (vec_icmp (IntCC.SignedLessThanOrEqual) ty x y)
+  (vec_alu_rrr (VecALUOp.LeS) (vec_lane ty) x y))
+(rule 5 (vec_icmp (IntCC.SignedGreaterThanOrEqual) ty x y)
+  (vec_alu_rrr (VecALUOp.LeS) (vec_lane ty) y x))
+(rule 6 (vec_icmp (IntCC.UnsignedLessThan) ty x y)
+  (vec_alu_rrr (VecALUOp.LtU) (vec_lane ty) x y))
+(rule 7 (vec_icmp (IntCC.UnsignedGreaterThan) ty x y)
+  (vec_alu_rrr (VecALUOp.LtU) (vec_lane ty) y x))
+(rule 8 (vec_icmp (IntCC.UnsignedLessThanOrEqual) ty x y)
+  (vec_alu_rrr (VecALUOp.LeU) (vec_lane ty) x y))
+(rule 9 (vec_icmp (IntCC.UnsignedGreaterThanOrEqual) ty x y)
+  (vec_alu_rrr (VecALUOp.LeU) (vec_lane ty) y x))
+
+(rule 10 (lower (icmp ty @ (ty_vec128 _) cc x y))
+  (value_reg (vec_icmp cc ty (put_in_reg x) (put_in_reg y))))
+
+;;;; Rules for vector any_true/all_true/bitmask ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; `vmsknz.b` sets bit `i` of the low 16 bits of lane 0 for each non-zero byte
+;; of its input, so extracting lane 0 and testing for non-zero gives `any_true`
+;; for every integer vector type.
+(rule 10 (lower (vany_true _ x @ (value_type (ty_vec128_int _))))
+  (let ((mask Reg (vec_alu_rr (VecUnALUOp.MaskNz) (VecLane.B) (put_in_reg x)))
+        (bits Reg (vec_pick_gpr (VecLane.W) mask false 0)))
+    (value_reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg) bits))))
+
+;; `all_true` is `!any_true(x == 0)`, where the per-lane equality mask has an
+;; all-ones lane exactly for the zero lanes.
+(rule 10 (lower (vall_true _ x @ (value_type (ty_vec128_int ty))))
+  (let ((zero Reg (vec_repl_gpr (VecLane.D) (zero_reg)))
+        (eq Reg (vec_alu_rrr (VecALUOp.Eq) (vec_lane ty) (put_in_reg x) zero))
+        (mask Reg (vec_alu_rr (VecUnALUOp.MaskNz) (VecLane.B) eq))
+        (bits Reg (vec_pick_gpr (VecLane.W) mask false 0)))
+    (value_reg (loa_alu_rri12 (AluOPRRI.Sltui) bits (imm12 1)))))
+
+;; `vmskltz.b/h/w/d` packs the sign bit of every lane into the low bits of lane
+;; 0, which is exactly `vhigh_bits`.
+(rule 10 (lower (vhigh_bits _ x @ (value_type (ty_vec128_int ty))))
+  (value_reg (vec_pick_gpr (VecLane.W)
+    (vec_alu_rr (VecUnALUOp.MaskLtZ) (vec_lane ty) (put_in_reg x))
+    false
+    0)))
+
+;;;; Rules for `extractlane`/`insertlane` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 12 (lower (extractlane _ vec @ (value_type $F32X4) (u8_from_uimm8 idx)))
+  (value_reg (loa_bitcast
+    (vec_pick_gpr (VecLane.W) (put_in_reg vec) false idx)
+    $I32
+    $F32)))
+
+(rule 12 (lower (extractlane _ vec @ (value_type $F64X2) (u8_from_uimm8 idx)))
+  (value_reg (loa_bitcast
+    (vec_pick_gpr (VecLane.D) (put_in_reg vec) false idx)
+    $I64
+    $F64)))
+
+(rule 10 (lower (extractlane _ vec @ (value_type ty @ (ty_vec128 _)) (u8_from_uimm8 idx)))
+  (value_reg (vec_pick_gpr (vec_lane ty) (put_in_reg vec) false idx)))
+
+(rule 12 (lower (insertlane _ vec @ (value_type $F32X4) x (u8_from_uimm8 idx)))
+  (value_reg (vec_ins_lane
+    (VecLane.W)
+    (put_in_reg vec)
+    (loa_bitcast (put_in_reg x) $F32 $I32)
+    idx)))
+
+(rule 12 (lower (insertlane _ vec @ (value_type $F64X2) x (u8_from_uimm8 idx)))
+  (value_reg (vec_ins_lane
+    (VecLane.D)
+    (put_in_reg vec)
+    (loa_bitcast (put_in_reg x) $F64 $I64)
+    idx)))
+
+(rule 10 (lower (insertlane ty @ (ty_vec128 _) vec x (u8_from_uimm8 idx)))
+  (value_reg (vec_ins_lane (vec_lane ty) (put_in_reg vec) (put_in_reg x) idx)))
+
+;;;; Rules for vector loads and stores ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (load ty @ (ty_vec128 _) (little_or_native_endian flags) addr offset))
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.VecLoad
+          dst
+          flags
+          (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))))))
+    (value_reg (writable_reg_to_reg dst))))
+
+(rule 10 (lower (store (little_or_native_endian flags)
+                      src @ (value_type ty @ (ty_vec128 _)) addr offset))
+  (side_effect (SideEffectNoResult.Inst
+    (MInst.VecStore
+      (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))
+      flags
+      (put_in_reg src)))))
+
+;;;; Rules for float vector arithmetic ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (fadd ty @ (ty_float_vec128 _) x y))
+  (value_reg (vec_falu_rrr (VecFALUOp.Add) (vec_float_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (fsub ty @ (ty_float_vec128 _) x y))
+  (value_reg (vec_falu_rrr (VecFALUOp.Sub) (vec_float_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (fmul ty @ (ty_float_vec128 _) x y))
+  (value_reg (vec_falu_rrr (VecFALUOp.Mul) (vec_float_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (fdiv ty @ (ty_float_vec128 _) x y))
+  (value_reg (vec_falu_rrr (VecFALUOp.Div) (vec_float_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (sqrt ty @ (ty_float_vec128 _) x))
+  (value_reg (vec_falu_rr (VecFUnALUOp.Sqrt) (vec_float_lane ty) (put_in_reg x))))
+
+;; There are no `vfabs`/`vfneg` instructions; clear or flip the sign bit of
+;; each lane instead.
+(rule 10 (lower (fabs ty @ (ty_float_vec128 _) x))
+  (value_reg (vec_lane_imm
+    (VecLaneImmOp.Bitclri)
+    (vec_float_lane ty)
+    (put_in_reg x)
+    (vec_float_sign_bit ty))))
+
+(rule 10 (lower (fneg ty @ (ty_float_vec128 _) x))
+  (value_reg (vec_lane_imm
+    (VecLaneImmOp.Bitrevi)
+    (vec_float_lane ty)
+    (put_in_reg x)
+    (vec_float_sign_bit ty))))
+
+(decl vec_float_sign_bit (Type) u8)
+(rule (vec_float_sign_bit $F32X4) 31)
+(rule (vec_float_sign_bit $F64X2) 63)
+
+;; `vfmin`/`vfmax` return the non-NaN operand when one input is NaN, whereas
+;; wasm requires NaN propagation.  Blend the NaN result back in using the
+;; unordered comparison mask.
+;; `x + y` is NaN exactly when either input is NaN, and it quiets a
+;; signalling NaN input.
+(decl vec_fminmax (VecFALUOp VecLane Reg Reg) Reg)
+(rule (vec_fminmax op l x y)
+  (let ((nanmask Reg (vec_fcmp (VecFCmpCond.Cun) l x y))
+        (nan Reg (vec_falu_rrr (VecFALUOp.Add) l x y))
+        (mm Reg (vec_falu_rrr op l x y)))
+    (vec_bitsel mm nan nanmask)))
+
+(rule 10 (lower (fmin ty @ (ty_float_vec128 _) x y))
+  (value_reg (vec_fminmax
+    (VecFALUOp.Min) (vec_float_lane ty) (put_in_reg x) (put_in_reg y))))
+
+(rule 10 (lower (fmax ty @ (ty_float_vec128 _) x y))
+  (value_reg (vec_fminmax
+    (VecFALUOp.Max) (vec_float_lane ty) (put_in_reg x) (put_in_reg y))))
+
+;;;; Rules for `fma` on float vectors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (fma ty @ (ty_float_vec128 _) x y z))
+  (value_reg (vec_fma
+    (vec_float_lane ty)
+    (put_in_reg x)
+    (put_in_reg y)
+    (put_in_reg z))))
+
+;;;; Rules for float vector comparisons ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (fcmp _ cc x @ (value_type (ty_float_vec128 ty)) y))
+  (value_reg (vec_fcmp
+    (floatcc_to_veccond cc)
+    (vec_float_lane ty)
+    (put_in_reg x)
+    (put_in_reg y))))
+
+;;;; Rules for `select` on vectors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (select ty @ (ty_vec128 _) cond x y))
+  (let ((nz Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg) (put_in_reg cond)))
+        (zero Reg (vec_repl_gpr (VecLane.D) (zero_reg)))
+        (nv Reg (vec_repl_gpr (VecLane.D) nz))
+        (mask Reg (vec_alu_rrr (VecALUOp.Sub) (VecLane.D) zero nv)))
+    (value_reg (vec_bitsel (put_in_reg y) (put_in_reg x) mask))))
+
+;;;; Rules for lane widening ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 10 (lower (swiden_low _ x @ (value_type ty)))
+  (value_reg (vec_widen (vec_lane ty) false true (put_in_reg x))))
+
+(rule 10 (lower (swiden_high _ x @ (value_type ty)))
+  (value_reg (vec_widen (vec_lane ty) true true (put_in_reg x))))
+
+(rule 10 (lower (uwiden_low _ x @ (value_type ty)))
+  (value_reg (vec_widen (vec_lane ty) false false (put_in_reg x))))
+
+(rule 10 (lower (uwiden_high _ x @ (value_type ty)))
+  (value_reg (vec_widen (vec_lane ty) true false (put_in_reg x))))
+
+;;;; Rules for `shuffle` and `swizzle` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; `vshuf.b` performs a per-byte two-source shuffle: bit 4 of each mask byte
+;; selects the source vector and bits 3..0 the source lane.  The immediate mask
+;; is rewritten at compile time to match those semantics.
+(rule 10 (lower (shuffle _ a b (u128_from_immediate n)))
+  (let ((mask Reg (vec_const $I8X16 (vec_shuffle_const n))))
+    (value_reg (vec_shuf_b (put_in_reg a) (put_in_reg b) mask))))
+
+;; `i8x16.swizzle(a, b)`: for each byte, if `b[i] < 16` select `a[b[i]]`,
+;; otherwise produce zero.  Clamp the indices to 31, flip bit 4 so that
+;; in-range indices select `a` and out-of-range ones select a zero vector.
+(rule 10 (lower (swizzle _ a b))
+  (let ((idx Reg (vec_alu_rri (VecALUImmOp.MinU) (VecLane.B) (put_in_reg b) 31))
+        (mask Reg (vec_lane_imm (VecLaneImmOp.Xori) (VecLane.B) idx 0x10))
+        (zero Reg (vec_repl_gpr (VecLane.D) (zero_reg))))
+    (value_reg (vec_shuf_b (put_in_reg a) zero mask))))
+
+;;;; Rules for vector bitcasts ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; All 128-bit vectors live in the same register class, so bitcasts between
+;; vector types are the identity.
+(rule 10 (lower (bitcast ty @ (ty_vec128 _) _ x @ (value_type (ty_vec128 _))))
+  (value_reg (put_in_reg x)))

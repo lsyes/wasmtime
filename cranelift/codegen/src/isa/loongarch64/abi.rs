@@ -99,6 +99,14 @@ impl ABIMachineSpec for LoongArch64MachineDeps {
                     let x = Some(f_reg(next_f_reg));
                     next_f_reg += 1;
                     x
+                } else if (next_f_reg + 1 <= f_end) && *rc == RegClass::Vector {
+                    // Vector registers alias pairs of floating-point registers,
+                    // so a 128-bit value occupies two consecutive floating-point
+                    // argument slots.  (The hardware ABI passes vectors in GPR
+                    // pairs; see SIMD_STATUS.md for why we deviate here.)
+                    let x = Some(v_reg(next_f_reg));
+                    next_f_reg += 2;
+                    x
                 } else {
                     None
                 };
@@ -436,7 +444,7 @@ impl ABIMachineSpec for LoongArch64MachineDeps {
                 let ty = match r_reg.class() {
                     RegClass::Int => I64,
                     RegClass::Float => F64,
-                    RegClass::Vector => unimplemented!("Vector clobber saves"),
+                    RegClass::Vector => I8X16,
                 };
                 cur_offset = align_to(cur_offset, ty.bytes());
                 insts.push(Inst::gen_store(
@@ -479,7 +487,7 @@ impl ABIMachineSpec for LoongArch64MachineDeps {
             let ty = match rreg.class() {
                 RegClass::Int => I64,
                 RegClass::Float => F64,
-                RegClass::Vector => unimplemented!("Vector clobber restores"),
+                RegClass::Vector => I8X16,
             };
             cur_offset = align_to(cur_offset, ty.bytes());
             insts.push(Inst::gen_load(
@@ -547,7 +555,9 @@ impl ABIMachineSpec for LoongArch64MachineDeps {
     ) -> u32 {
         match rc {
             RegClass::Int | RegClass::Float => 1,
-            RegClass::Vector => 1,
+            // Spill slots are `word_bits` (8 bytes) wide, so a 128-bit vector
+            // needs two.
+            RegClass::Vector => 2,
         }
     }
 
@@ -773,7 +783,33 @@ const DEFAULT_CLOBBERS: PRegSet = PRegSet::empty()
     .with(pf_reg(20))
     .with(pf_reg(21))
     .with(pf_reg(22))
-    .with(pf_reg(23));
+    .with(pf_reg(23))
+    // All vector registers are caller-saved.  Only `$vr24`-`$vr31` are
+    // partially preserved (their low 64 bits), and we never allocate those.
+    .with(pv_reg(0))
+    .with(pv_reg(1))
+    .with(pv_reg(2))
+    .with(pv_reg(3))
+    .with(pv_reg(4))
+    .with(pv_reg(5))
+    .with(pv_reg(6))
+    .with(pv_reg(7))
+    .with(pv_reg(8))
+    .with(pv_reg(9))
+    .with(pv_reg(10))
+    .with(pv_reg(11))
+    .with(pv_reg(12))
+    .with(pv_reg(13))
+    .with(pv_reg(14))
+    .with(pv_reg(15))
+    .with(pv_reg(16))
+    .with(pv_reg(17))
+    .with(pv_reg(18))
+    .with(pv_reg(19))
+    .with(pv_reg(20))
+    .with(pv_reg(21))
+    .with(pv_reg(22))
+    .with(pv_reg(23));
 
 const ALL_CLOBBERS: PRegSet = PRegSet::empty()
     .with(px_reg(1))
@@ -835,7 +871,39 @@ const ALL_CLOBBERS: PRegSet = PRegSet::empty()
     .with(pf_reg(28))
     .with(pf_reg(29))
     .with(pf_reg(30))
-    .with(pf_reg(31));
+    .with(pf_reg(31))
+    .with(pv_reg(0))
+    .with(pv_reg(1))
+    .with(pv_reg(2))
+    .with(pv_reg(3))
+    .with(pv_reg(4))
+    .with(pv_reg(5))
+    .with(pv_reg(6))
+    .with(pv_reg(7))
+    .with(pv_reg(8))
+    .with(pv_reg(9))
+    .with(pv_reg(10))
+    .with(pv_reg(11))
+    .with(pv_reg(12))
+    .with(pv_reg(13))
+    .with(pv_reg(14))
+    .with(pv_reg(15))
+    .with(pv_reg(16))
+    .with(pv_reg(17))
+    .with(pv_reg(18))
+    .with(pv_reg(19))
+    .with(pv_reg(20))
+    .with(pv_reg(21))
+    .with(pv_reg(22))
+    .with(pv_reg(23))
+    .with(pv_reg(24))
+    .with(pv_reg(25))
+    .with(pv_reg(26))
+    .with(pv_reg(27))
+    .with(pv_reg(28))
+    .with(pv_reg(29))
+    .with(pv_reg(30))
+    .with(pv_reg(31));
 
 const NO_CLOBBERS: PRegSet = PRegSet::empty();
 
@@ -884,7 +952,33 @@ const fn create_reg_environment() -> MachineEnv {
             .with(pf_reg(19))
             .with(pf_reg(20))
             .with(pf_reg(21)),
-        PRegSet::empty(),
+        // $vr0-$vr23 (all caller-saved; $vr24-$vr31 are only partially
+        // preserved across calls and so are left out of the allocatable set).
+        PRegSet::empty()
+            .with(pv_reg(0))
+            .with(pv_reg(1))
+            .with(pv_reg(2))
+            .with(pv_reg(3))
+            .with(pv_reg(4))
+            .with(pv_reg(5))
+            .with(pv_reg(6))
+            .with(pv_reg(7))
+            .with(pv_reg(8))
+            .with(pv_reg(9))
+            .with(pv_reg(10))
+            .with(pv_reg(11))
+            .with(pv_reg(12))
+            .with(pv_reg(13))
+            .with(pv_reg(14))
+            .with(pv_reg(15))
+            .with(pv_reg(16))
+            .with(pv_reg(17))
+            .with(pv_reg(18))
+            .with(pv_reg(19))
+            .with(pv_reg(20))
+            .with(pv_reg(21))
+            .with(pv_reg(22))
+            .with(pv_reg(23)),
     ];
 
     let non_preferred_regs_by_class: [PRegSet; 3] = [
