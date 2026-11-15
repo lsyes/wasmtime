@@ -112,14 +112,15 @@ backend.
 
 Built with `cargo build --bin wasmtime` (debug).
 
-### Entire spec test suite — 199/199 pass
+### Entire spec test suite — 258/258 pass
 
 ```
 for f in tests/spec_testsuite/*.wast; do
   ./target/debug/wasmtime wast --ignore-error-messages "$f" || echo "FAIL $f"
 done
+# => pass=258 fail=0
 ```
-All 199 files pass, including the 59 `simd_*.wast` files and the 7 relaxed
+All 258 files pass, including the 59 `simd_*.wast` files and the 7 relaxed
 SIMD files (`i16x8_relaxed_q15mulr_s`, `i32x4_relaxed_trunc`,
 `i8x16_relaxed_swizzle`, `relaxed_dot_product`, `relaxed_laneselect`,
 `relaxed_madd_nmadd`, `relaxed_min_max`).  No `-W simd=y` is needed any more
