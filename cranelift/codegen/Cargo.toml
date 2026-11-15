@@ -94,6 +94,7 @@ x86 = []
 arm64 = []
 s390x = []
 riscv64 = []
+loongarch64 = []
 pulley = ["pulley-fallback"]
 
 # Enable the Pulley ISA targets only when the target machine has no native
@@ -113,7 +114,7 @@ all-arch = ["all-native-arch", "pulley"]
 
 # Option to enable all architectures that correspond to an actual native target
 # (that is, exclude Pulley).
-all-native-arch = ["x86", "arm64", "s390x", "riscv64"]
+all-native-arch = ["x86", "arm64", "s390x", "riscv64", "loongarch64"]
 
 # For dependent crates that want to serialize some parts of cranelift
 enable-serde = [

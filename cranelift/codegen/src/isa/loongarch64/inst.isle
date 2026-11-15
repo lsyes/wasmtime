@@ -1,0 +1,833 @@
+;; LoongArch64 instruction definitions and lowering helpers.
+;;
+;; LoongArch is a 64-bit RISC ISA with 32 general-purpose registers ($r0 is
+;; hardwired zero), 32 floating-point registers and 8 floating-point condition
+;; code registers ($fcc0-$fcc7).  All instructions are 32 bits wide and
+;; naturally aligned.
+
+;; Instruction formats.
+(type MInst
+  (enum
+    ;; Nop.
+    (Nop)
+
+    ;; Materialize a constant into a register.  Integer constants use
+    ;; lu12i.w/ori/lu32i.d/lu52i.d; floating-point constants are materialized
+    ;; in a GPR and then moved to the FPR.
+    (LoadInlineConst
+      (rd WritableReg)
+      (ty Type)
+      (imm u64))
+
+    ;; An ALU operation with two register sources.
+    (AluRRR
+      (alu_op AluOPRRR)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg))
+
+    ;; An ALU operation with a register source and a 12-bit immediate.
+    (AluRRImm12
+      (alu_op AluOPRRI)
+      (rd WritableReg)
+      (rs Reg)
+      (imm Imm12))
+
+    ;; A shift operation with a register source and a 5/6-bit immediate.
+    (AluRRShift
+      (alu_op AluOPRRShift)
+      (rd WritableReg)
+      (rs Reg)
+      (imm u8))
+
+    ;; An ALU operation with a 20-bit immediate and no register source
+    ;; (lu12i.w/lu32i.d/pcaddu12i).
+    (AluRRImm20
+      (alu_op AluOPRRImm20)
+      (rd WritableReg)
+      (imm Imm20))
+
+    ;; A bit-field instruction (bstrins/bstrpick).
+    (AluBitfield
+      (alu_op AluBitfieldOP)
+      (rd WritableReg)
+      (rs Reg)
+      (msb u8)
+      (lsb u8))
+
+    ;; A shift-add instruction (alsl.d/alsl.w): rd = (rs1 << shift) + rs2.
+    (AluRRRShift
+      (alu_op AluRRRShiftOP)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg)
+      (shift u8))
+
+    ;; A unary ALU operation (clz/ctz/revb/ext/bitrev).
+    (UnaryRR
+      (alu_op UnaryOP)
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; A floating-point operation with two register sources.
+    (FpuRRR
+      (alu_op FpuOPRRR)
+      (ty Type)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg))
+
+    ;; A floating-point operation with one register source.
+    (FpuRR
+      (alu_op FpuOPRR)
+      (ty Type)
+      (rd WritableReg)
+      (rs Reg))
+
+    ;; A fused multiply-add with three register sources.
+    (FpuRRRR
+      (alu_op FpuOPRRRR)
+      (ty Type)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg)
+      (rs3 Reg))
+
+    ;; A floating-point comparison.  The result is materialized in a GPR as 0
+    ;; or 1.
+    (Fcmp
+      (cond FpuCond)
+      (ty Type)
+      (rd WritableReg)
+      (rs1 Reg)
+      (rs2 Reg))
+
+    ;; Select between two integer registers based on a condition.
+    (Select
+      (rd WritableReg)
+      (cond Reg)
+      (rs1 Reg)
+      (rs2 Reg))
+
+    ;; Bitcast between an integer register and a floating-point register.
+    (Bitcast
+      (rd WritableReg)
+      (rs Reg)
+      (from Type)
+      (to Type))
+
+    ;; Select between two floating-point registers based on a condition.
+    (FpuSelect
+      (ty Type)
+      (rd WritableReg)
+      (cond Reg)
+      (rs1 Reg)
+      (rs2 Reg))
+
+    ;; A load.
+    (Load
+      (rd WritableReg)
+      (op LoadOP)
+      (flags MemFlagsData)
+      (from AMode))
+
+    ;; A store.
+    (Store
+      (to AMode)
+      (op StoreOP)
+      (flags MemFlagsData)
+      (src Reg))
+
+    ;; Pseudo-instructions that capture register arguments in vregs.
+    (Args
+      (args BoxedSliceArgPair))
+    (Rets
+      (rets BoxedSliceRetPair))
+
+    ;; Return from a function.
+    (Ret)
+
+    ;; Extend a value from `from_bits` to `to_bits`, sign or zero extending.
+    (Extend
+      (rd WritableReg)
+      (rn Reg)
+      (signed bool)
+      (from_bits u8)
+      (to_bits u8))
+
+    ;; A direct call.
+    (Call (info BoxCallInfo))
+
+    ;; An indirect call.
+    (CallInd (info BoxCallIndInfo))
+
+    ;; A direct tail call.
+    (ReturnCall (info BoxReturnCallInfo))
+
+    ;; An indirect tail call.
+    (ReturnCallInd (info BoxReturnCallIndInfo))
+
+    ;; Trap if the comparison succeeds.
+    (TrapIf
+      (cmp IntegerCompare)
+      (trap_code TrapCode))
+
+    ;; An unconditional branch.
+    (Jal
+      (label MachLabel))
+
+    ;; A conditional branch.
+    (CondBr
+      (taken CondBrTarget)
+      (not_taken CondBrTarget)
+      (kind IntegerCompare))
+
+    ;; Convert a floating-point value to a signed or unsigned integer.
+    (CvtFloatToInt
+      (rd WritableReg)
+      (rs Reg)
+      (from Type)
+      (to Type)
+      (signed bool)
+      (saturating bool)
+      (trap bool))
+
+    ;; Convert a signed or unsigned integer to a floating-point value.
+    (CvtIntToFloat
+      (rd WritableReg)
+      (rs Reg)
+      (from Type)
+      (to Type)
+      (signed bool))
+
+    ;; Materialize the address of an external symbol plus a constant offset.
+    (LoadExtName
+      (rd WritableReg)
+      (name BoxExternalName)
+      (offset i64))
+
+    ;; Materialize an address (stack slot / constant / label) into a register.
+    (LoadAddr
+      (rd WritableReg)
+      (mem AMode))
+
+    ;; A register-to-register move.
+    (Mov
+      (rd WritableReg)
+      (rm Reg)
+      (ty Type))
+
+    ;; A move from a fixed physical register.
+    (MovFromPReg
+      (rd WritableReg)
+      (rm PReg))
+
+    ;; A memory fence (`dbar`).
+    (Fence
+      (pred u8)
+      (succ u8))
+
+    ;; A debug breakpoint.
+    (Ebreak)
+
+    ;; An instruction that is guaranteed to trap.
+    (Udf
+      (trap_code TrapCode))
+
+    ;; An indirect branch/jump through a register.
+    (Jirl
+      (rd WritableReg)
+      (base Reg)
+      (offset i32))
+
+    ;; A table jump for `br_table`.
+    (BrTable
+      (index Reg)
+      (tmp1 WritableReg)
+      (tmp2 WritableReg)
+      (default MachLabel)
+      (targets BoxVecMachLabel))
+
+    ;; Raw bytes.
+    (RawData
+      (data VecU8))
+
+    ;; Load the address of a label into a register.
+    (LabelAddress
+      (dst WritableReg)
+      (label MachLabel))
+
+    ;; Population count, expanded during emission.
+    (Popcnt
+      (rd WritableReg)
+      (rs Reg)
+      (ty Type))
+
+    ;; A stack-probe loop.
+    (StackProbeLoop
+      (guard_size u32)
+      (probe_count u32)
+      (tmp WritableReg))
+
+    ;; A pseudo-instruction that marks a safepoint for the embedder.
+    (SequencePoint)
+
+    ;; An unwind pseudo-instruction.
+    (Unwind
+      (inst UnwindInst))
+
+    ;; A dummy use, useful to keep a value alive.
+    (DummyUse
+      (reg Reg))
+
+    ;; Emit an island (out-of-line constant pool / veneer region).
+    (EmitIsland
+      (needed_space u32))
+
+  )
+)
+
+;;;; Integer ALU operations ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(type AluOPRRR (enum
+  (AddD) (SubD) (AddW) (SubW)
+  (MulD) (MulW)
+  (MulhD) (MulhDu) (MulhW) (MulhWu)
+  (DivD) (DivDu) (ModD) (ModDu)
+  (DivW) (DivWu) (ModW) (ModWu)
+  (And) (Or) (Xor) (Nor) (Andn) (Orn)
+  (SllD) (SrlD) (SraD) (SllW) (SrlW) (SraW)
+  (Slt) (Sltu)
+  (RotrD) (RotrW)
+  (MaskEqz) (MaskNez)
+))
+
+(type AluOPRRI (enum
+  (AddiD) (AddiW)
+  (Andi) (Ori) (Xori)
+  (Slti)
+  (Lu52iD)
+))
+
+(type AluOPRRShift (enum
+  (SlliD) (SrliD) (SraiD)
+  (SlliW) (SrliW) (SraiW)
+  (RotriD) (RotriW)
+))
+
+(type AluOPRRImm20 (enum
+  (Lu12iW)
+  (Lu32iD)
+  (Pcaddu12i)
+  (Pcaddu18i)
+))
+
+(type AluBitfieldOP (enum
+  (BstrinsD) (BstrpickD)
+  (BstrinsW) (BstrpickW)
+))
+
+(type AluRRRShiftOP (enum
+  (AlslD) (AlslW)
+))
+
+(type UnaryOP (enum
+  (ClzD) (ClzW) (CtzD) (CtzW)
+  (ExtWB) (ExtWH)
+  (Revb2h) (Revb4h) (Revb2w) (RevbD)
+  (BitrevD)
+  (BitrevW)
+))
+
+;;;; Floating point ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(type FpuOPRRR (enum
+  (Fadd) (Fsub) (Fmul) (Fdiv)
+  (Fmin) (Fmax)
+  (Fmina) (Fmaxa)
+  (Fcopysign)
+))
+
+(type FpuOPRR (enum
+  (Fabs) (Fneg) (Fsqrt)
+  (FcvtSD) (FcvtDS)
+  (Frint)
+  ;; float -> integer in a floating-point register
+  (FtintRzWD) (FtintRzWS) (FtintRzLD) (FtintRzLS)
+  ;; integer-in-FPR -> float
+  (FfintDW) (FfintSW) (FfintDL) (FfintSL)
+))
+
+(type FpuOPRRRR (enum
+  (Fmadd) (Fmsub) (Fnmadd) (Fnmsub)
+))
+
+(type FpuCond (enum
+  (Caf) (Cun) (Ceq) (Cueq) (Clt) (Cult) (Cle) (Cule)
+  (Cne) (Cor) (Cugt) (Cuge) (Cune)
+))
+
+;;;; Memory operations ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(type LoadOP (enum
+  (LdB) (LdBu)
+  (LdH) (LdHu)
+  (LdW) (LdWu)
+  (LdD)
+  (FldS) (FldD)
+))
+
+(type StoreOP (enum
+  (StB) (StH) (StW) (StD)
+  (FstS) (FstD)
+))
+
+;;;; Primitive external types ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(type AMode (primitive AMode))
+(type IntegerCompare (primitive IntegerCompare))
+(type CondBrTarget (primitive CondBrTarget))
+(type Imm12 (primitive Imm12))
+(type Imm20 (primitive Imm20))
+
+(type BoxCallInfo (primitive BoxCallInfo))
+(type BoxCallIndInfo (primitive BoxCallIndInfo))
+(type BoxReturnCallInfo (primitive BoxReturnCallInfo))
+(type BoxReturnCallIndInfo (primitive BoxReturnCallIndInfo))
+(type VecU8 (primitive VecU8))
+
+;;;; Float type helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl float_ty (Type) FpuOPWidthHelper)
+(type FpuOPWidthHelper (enum (S) (D)))
+(rule (float_ty $F32) (FpuOPWidthHelper.S))
+(rule (float_ty $F64) (FpuOPWidthHelper.D))
+
+;;;; Load/store constructors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl loa_load_op (Type) LoadOP)
+(rule (loa_load_op $I8) (LoadOP.LdB))
+(rule (loa_load_op $I16) (LoadOP.LdH))
+(rule (loa_load_op $I32) (LoadOP.LdW))
+(rule (loa_load_op $I64) (LoadOP.LdD))
+(rule (loa_load_op $F32) (LoadOP.FldS))
+(rule (loa_load_op $F64) (LoadOP.FldD))
+
+(decl loa_store_op (Type) StoreOP)
+(rule (loa_store_op $I8) (StoreOP.StB))
+(rule (loa_store_op $I16) (StoreOP.StH))
+(rule (loa_store_op $I32) (StoreOP.StW))
+(rule (loa_store_op $I64) (StoreOP.StD))
+(rule (loa_store_op $F32) (StoreOP.FstS))
+(rule (loa_store_op $F64) (StoreOP.FstD))
+
+(decl loa_load (WritableReg AMode Type MemFlagsData) MInst)
+(rule (loa_load rd addr ty flags)
+  (MInst.Load rd (loa_load_op ty) flags addr))
+
+(decl loa_store (AMode Type Reg MemFlagsData) MInst)
+(rule (loa_store addr ty rs flags)
+  (MInst.Store addr (loa_store_op ty) flags rs))
+
+;;;; AMode helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl amode_reg_offset (Reg i32) AMode)
+(extern constructor amode_reg_offset amode_reg_offset)
+
+(decl amode_sp_offset (i64) AMode)
+(extern constructor amode_sp_offset amode_sp_offset)
+
+(decl amode_fp_offset (i64) AMode)
+(extern constructor amode_fp_offset amode_fp_offset)
+
+(decl amode_slot_offset (StackSlot i32) AMode)
+(extern constructor amode_slot_offset amode_slot_offset)
+
+(decl amode_incoming_arg (i64) AMode)
+(extern constructor amode_incoming_arg amode_incoming_arg)
+
+(decl amode_const (VCodeConstant) AMode)
+(extern constructor amode_const amode_const)
+
+(decl amode_label (MachLabel) AMode)
+(extern constructor amode_label amode_label)
+
+;;;; Immediate helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl imm12 (i16) Imm12)
+(extern constructor imm12 imm12)
+
+(decl imm20 (i32) Imm20)
+(extern constructor imm20 imm20)
+
+(decl pure partial imm12_from_i64 (i64) Imm12)
+(extern constructor imm12_from_i64 imm12_from_i64)
+
+(decl pure partial imm12_from_u12 (i64) Imm12)
+(extern constructor imm12_from_u12 imm12_from_u12)
+
+(decl pure partial imm20_from_i64 (i64) Imm20)
+(extern constructor imm20_from_i64 imm20_from_i64)
+
+;;;; Compare helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl int_compare (IntCC Reg Reg) IntegerCompare)
+(extern constructor int_compare int_compare)
+
+(decl int_compare_inverse (IntegerCompare) IntegerCompare)
+(extern constructor int_compare_inverse int_compare_inverse)
+
+(decl int_compare_decompose (IntCC Reg Reg) IntegerCompare)
+(extern extractor infallible int_compare_decompose int_compare_decompose)
+
+(decl cmp_zero (IntCC Reg) IntegerCompare)
+(rule (cmp_zero cc r) (int_compare cc r (zero_reg)))
+
+(decl cmp_eqz (Reg) IntegerCompare)
+(rule (cmp_eqz r) (cmp_zero (IntCC.Equal) r))
+
+(decl cmp_nez (Reg) IntegerCompare)
+(rule (cmp_nez r) (cmp_zero (IntCC.NotEqual) r))
+
+(decl pure zero_reg () Reg)
+(extern constructor zero_reg zero_reg)
+
+(decl pure stack_reg () Reg)
+(extern constructor stack_reg stack_reg)
+
+(decl pure writable_stack_reg () WritableReg)
+(extern constructor writable_stack_reg writable_stack_reg)
+
+(decl pure link_reg () Reg)
+(extern constructor link_reg link_reg)
+
+(decl pure writable_link_reg () WritableReg)
+(extern constructor writable_link_reg writable_link_reg)
+
+(decl pure fp_reg () Reg)
+(extern constructor fp_reg fp_reg)
+
+(decl pure writable_fp_reg () WritableReg)
+(extern constructor writable_fp_reg writable_fp_reg)
+
+(decl pure spilltmp_reg () Reg)
+(extern constructor spilltmp_reg spilltmp_reg)
+
+(decl pure writable_spilltmp_reg () WritableReg)
+(extern constructor writable_spilltmp_reg writable_spilltmp_reg)
+
+(decl pure spilltmp_reg2 () Reg)
+(extern constructor spilltmp_reg2 spilltmp_reg2)
+
+;; Generate a comparison that tests whether `val` is nonzero.
+(decl is_nonzero_cmp (Value) IntegerCompare)
+(rule 0 (is_nonzero_cmp val @ (value_type (fits_in_64 _)))
+  (cmp_nez (sext val)))
+(rule 1 (is_nonzero_cmp val @ (value_type $I8))
+  (cmp_nez (zext val)))
+(rule 2 (is_nonzero_cmp (maybe_uextend (icmp _ cc a b @ (value_type (fits_in_64 _)))))
+  (icmp_to_int_compare cc a b))
+(rule 2 (is_nonzero_cmp (maybe_uextend (fcmp _ cc a @ (value_type ty) b)))
+  (fcmp_to_int_compare cc ty a b))
+
+(decl icmp_to_int_compare (IntCC Value Value) IntegerCompare)
+(rule 0 (icmp_to_int_compare cc a b @ (value_type (fits_in_64 _)))
+  (int_compare cc
+    (put_in_reg_for_icmp cc a)
+    (put_in_reg_for_icmp cc b)))
+
+(decl put_in_reg_for_icmp (IntCC Value) Reg)
+(rule 0 (put_in_reg_for_icmp cc val) (zext val))
+(rule 1 (put_in_reg_for_icmp cc val) (if (signed_cond_code cc)) (sext val))
+(rule 2 (put_in_reg_for_icmp (IntCC.Equal) val @ (value_type (fits_in_64 _))) (sext val))
+(rule 2 (put_in_reg_for_icmp (IntCC.NotEqual) val @ (value_type (fits_in_64 _))) (sext val))
+(rule 3 (put_in_reg_for_icmp (IntCC.Equal) val @ (value_type $I8)) (zext val))
+(rule 3 (put_in_reg_for_icmp (IntCC.NotEqual) val @ (value_type $I8)) (zext val))
+(rule 4 (put_in_reg_for_icmp _ (i64_from_iconst 0)) (zero_reg))
+
+(decl fcmp_to_int_compare (FloatCC Type Value Value) IntegerCompare)
+(rule 0 (fcmp_to_int_compare cc ty a b)
+  (cmp_nez (gen_fcmp cc ty a b)))
+
+;; Map a FloatCC to a LoongArch comparison.  All comparisons used here are
+;; "quiet" variants (no FP exceptions are raised).  `gt`/`ge` are implemented
+;; by swapping the operands around `lt`/`le`.
+(decl floatcc_to_fpucond (FloatCC) FpuCond)
+(rule (floatcc_to_fpucond (FloatCC.Ordered)) (FpuCond.Cor))
+(rule (floatcc_to_fpucond (FloatCC.Unordered)) (FpuCond.Cun))
+(rule (floatcc_to_fpucond (FloatCC.Equal)) (FpuCond.Ceq))
+(rule (floatcc_to_fpucond (FloatCC.NotEqual)) (FpuCond.Cune))
+(rule (floatcc_to_fpucond (FloatCC.OrderedNotEqual)) (FpuCond.Cne))
+(rule (floatcc_to_fpucond (FloatCC.UnorderedOrEqual)) (FpuCond.Cueq))
+(rule (floatcc_to_fpucond (FloatCC.LessThan)) (FpuCond.Clt))
+(rule (floatcc_to_fpucond (FloatCC.LessThanOrEqual)) (FpuCond.Cle))
+(rule (floatcc_to_fpucond (FloatCC.GreaterThan)) (FpuCond.Clt))
+(rule (floatcc_to_fpucond (FloatCC.GreaterThanOrEqual)) (FpuCond.Cle))
+(rule (floatcc_to_fpucond (FloatCC.UnorderedOrLessThan)) (FpuCond.Cult))
+(rule (floatcc_to_fpucond (FloatCC.UnorderedOrLessThanOrEqual)) (FpuCond.Cule))
+(rule (floatcc_to_fpucond (FloatCC.UnorderedOrGreaterThan)) (FpuCond.Cugt))
+(rule (floatcc_to_fpucond (FloatCC.UnorderedOrGreaterThanOrEqual)) (FpuCond.Cuge))
+
+;; Compare two floating-point values, materializing the result (0 or 1) in a
+;; GPR.
+(decl rec gen_fcmp (FloatCC Type Value Value) Reg)
+(rule 1 (gen_fcmp (FloatCC.GreaterThan) ty a b) (gen_fcmp (FloatCC.LessThan) ty b a))
+(rule 1 (gen_fcmp (FloatCC.GreaterThanOrEqual) ty a b) (gen_fcmp (FloatCC.LessThanOrEqual) ty b a))
+(rule 0 (gen_fcmp cc ty a b)
+  (let ((rs1 Reg (put_in_reg a))
+        (rs2 Reg (put_in_reg b))
+        (dst WritableReg (temp_writable_reg $I64))
+        (cond FpuCond (floatcc_to_fpucond cc))
+        (_ Unit (emit (MInst.Fcmp cond ty dst rs1 rs2))))
+    (writable_reg_to_reg dst)))
+
+;;;; Small instruction constructors ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl loa_iconst (Type u64) Reg)
+(rule (loa_iconst ty imm)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.LoadInlineConst dst ty imm))))
+    (writable_reg_to_reg dst)))
+
+(decl loa_fconst32 (u32) Reg)
+(extern constructor loa_fconst32 loa_fconst32)
+
+(decl loa_fconst64 (u64) Reg)
+(extern constructor loa_fconst64 loa_fconst64)
+
+(decl loa_alu_rrr (AluOPRRR Reg Reg) Reg)
+(rule (loa_alu_rrr op x y)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.AluRRR op dst x y))))
+    (writable_reg_to_reg dst)))
+
+(decl loa_alu_rri12 (AluOPRRI Reg Imm12) Reg)
+(rule (loa_alu_rri12 op x imm)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.AluRRImm12 op dst x imm))))
+    (writable_reg_to_reg dst)))
+
+(decl loa_alu_rrshift (AluOPRRShift Reg u8) Reg)
+(rule (loa_alu_rrshift op x imm)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.AluRRShift op dst x imm))))
+    (writable_reg_to_reg dst)))
+
+(decl loa_alu_rrrshift (AluRRRShiftOP Reg Reg u8) Reg)
+(rule (loa_alu_rrrshift op x y imm)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.AluRRRShift op dst x y imm))))
+    (writable_reg_to_reg dst)))
+
+(decl loa_unary (UnaryOP Reg) Reg)
+(rule (loa_unary op x)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.UnaryRR op dst x))))
+    (writable_reg_to_reg dst)))
+
+(decl loa_bitfield (AluBitfieldOP Reg u8 u8) Reg)
+(rule (loa_bitfield op x msb lsb)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.AluBitfield op dst x msb lsb))))
+    (writable_reg_to_reg dst)))
+
+(decl loa_fpu_rrr (FpuOPRRR Type Reg Reg) Reg)
+(rule (loa_fpu_rrr op ty x y)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.FpuRRR op ty dst x y))))
+    (writable_reg_to_reg dst)))
+
+(decl loa_fpu_rr (FpuOPRR Type Reg) Reg)
+(rule (loa_fpu_rr op ty x)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.FpuRR op ty dst x))))
+    (writable_reg_to_reg dst)))
+
+(decl loa_fpu_rrrr (FpuOPRRRR Type Reg Reg Reg) Reg)
+(rule (loa_fpu_rrrr op ty x y z)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.FpuRRRR op ty dst x y z))))
+    (writable_reg_to_reg dst)))
+
+;; Extend a register value to a wider integer type.
+(decl loa_extend (Reg Type Type bool) Reg)
+(rule (loa_extend r from to signed)
+  (let ((dst WritableReg (temp_writable_reg to))
+        (_ Unit (emit (MInst.Extend dst r signed (ty_bits from) (ty_bits to)))))
+    (writable_reg_to_reg dst)))
+
+(decl sext (Value) Reg)
+(rule (sext v @ (value_type $I64)) (put_in_reg v))
+(rule (sext v @ (value_type $I32)) (loa_extend (put_in_reg v) $I32 $I64 true))
+(rule (sext v @ (value_type $I16)) (loa_extend (put_in_reg v) $I16 $I64 true))
+(rule (sext v @ (value_type $I8)) (loa_extend (put_in_reg v) $I8 $I64 true))
+
+(decl zext (Value) Reg)
+(rule (zext v @ (value_type $I64)) (put_in_reg v))
+(rule (zext v @ (value_type $I32)) (loa_extend (put_in_reg v) $I32 $I64 false))
+(rule (zext v @ (value_type $I16)) (loa_extend (put_in_reg v) $I16 $I64 false))
+(rule (zext v @ (value_type $I8)) (loa_extend (put_in_reg v) $I8 $I64 false))
+
+;; Bitcast between integer and floating-point registers.
+(decl loa_bitcast (Reg Type Type) Reg)
+(rule (loa_bitcast r from to)
+  (let ((dst WritableReg (temp_writable_reg to))
+        (_ Unit (emit (MInst.Bitcast dst r from to))))
+    (writable_reg_to_reg dst)))
+
+;; Select between two integer registers.
+(decl loa_select (Reg Reg Reg) Reg)
+(rule (loa_select cond x y)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.Select dst cond x y))))
+    (writable_reg_to_reg dst)))
+
+;; Select between two floating-point registers.
+(decl loa_fselect (Type Reg Reg Reg) Reg)
+(rule (loa_fselect ty cond x y)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.FpuSelect ty dst cond x y))))
+    (writable_reg_to_reg dst)))
+
+;;;; Trap and branch helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl gen_trapif (IntegerCompare TrapCode) InstOutput)
+(rule (gen_trapif cond trap_code)
+  (side_effect (SideEffectNoResult.Inst (MInst.TrapIf cond trap_code))))
+
+;; Consume a comparison, producing a branch on its result.
+(decl cond_br (IntegerCompare CondBrTarget CondBrTarget) SideEffectNoResult)
+(rule (cond_br cmp then else)
+  (SideEffectNoResult.Inst (MInst.CondBr then else cmp)))
+
+;; An unconditional jump to a label.
+(decl loa_j (MachLabel) SideEffectNoResult)
+(rule (loa_j label)
+  (SideEffectNoResult.Inst (MInst.Jal label)))
+
+(decl label_to_br_target (MachLabel) CondBrTarget)
+(extern constructor label_to_br_target label_to_br_target)
+(convert MachLabel CondBrTarget label_to_br_target)
+
+(decl partial lower_branch (Inst MachLabelSlice) Unit)
+(rule (lower_branch (jump _) (single_target label))
+      (emit_side_effect (loa_j label)))
+
+(rule (lower_branch (brif v _ _) (two_targets then else))
+  (emit_side_effect (cond_br (is_nonzero_cmp v) then else)))
+
+(decl lower_br_table (Reg MachLabelSlice) Unit)
+(extern constructor lower_br_table lower_br_table)
+
+(rule (lower_branch (br_table index _) targets)
+  (lower_br_table index targets))
+
+(decl load_ra () Reg)
+(extern constructor load_ra load_ra)
+
+;;;; Call info helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl gen_call_info (Sig ExternalName CallArgList CallRetList OptionTryCallInfo bool) BoxCallInfo)
+(extern constructor gen_call_info gen_call_info)
+
+(decl gen_call_ind_info (Sig Reg CallArgList CallRetList OptionTryCallInfo) BoxCallIndInfo)
+(extern constructor gen_call_ind_info gen_call_ind_info)
+
+(decl gen_return_call_info (Sig ExternalName CallArgList) BoxReturnCallInfo)
+(extern constructor gen_return_call_info gen_return_call_info)
+
+(decl gen_return_call_ind_info (Sig Reg CallArgList) BoxReturnCallIndInfo)
+(extern constructor gen_return_call_ind_info gen_return_call_ind_info)
+
+(decl gen_args (BoxedSliceArgPair) MInst)
+(rule (gen_args args) (MInst.Args args))
+
+(decl gen_rets (BoxedSliceRetPair) MInst)
+(rule (gen_rets rets) (MInst.Rets rets))
+
+;;;; Float conversion helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; Bounds used by `fcvt_to_{sint,uint}` checks.  These mirror the constants used
+;; by the other backends: they are the exact powers of two at which the
+;; conversion is out of range.
+(decl fcvt_smin_bound (Type Type bool) u64)
+(extern constructor fcvt_smin_bound fcvt_smin_bound)
+(decl fcvt_smax_bound (Type Type bool) u64)
+(extern constructor fcvt_smax_bound fcvt_smax_bound)
+(decl fcvt_umin_bound (Type bool) u64)
+(extern constructor fcvt_umin_bound fcvt_umin_bound)
+(decl fcvt_umax_bound (Type Type bool) u64)
+(extern constructor fcvt_umax_bound fcvt_umax_bound)
+
+
+;;;; Stack helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl gen_stack_slot_amode (StackSlot i32) AMode)
+(extern constructor gen_stack_slot_amode gen_stack_slot_amode)
+
+(decl gen_stack_addr (StackSlot Offset32) Reg)
+(extern constructor gen_stack_addr gen_stack_addr)
+
+;; Construct an AMode for `addr + offset`.
+(decl amode (Value Offset32) AMode)
+(extern constructor amode amode)
+
+
+;;;; Misc helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl pure sp_preg () PReg)
+(extern constructor sp_preg sp_preg)
+
+(decl pure fp_preg () PReg)
+(extern constructor fp_preg fp_preg)
+
+(decl pure partial shift_imm_from_i64 (i64) u8)
+(extern constructor shift_imm_from_i64 shift_imm_from_i64)
+
+(decl cvt_float_to_int (WritableReg Reg Type Type bool bool bool) MInst)
+(rule (cvt_float_to_int rd rs from to signed saturating trap)
+  (MInst.CvtFloatToInt rd rs from to signed saturating trap))
+
+(decl cvt_int_to_float (WritableReg Reg Type Type bool) MInst)
+(rule (cvt_int_to_float rd rs from to signed)
+  (MInst.CvtIntToFloat rd rs from to signed))
+
+;; Materialize the address of an external symbol.
+(decl load_ext_name (ExternalName i64 RelocDistance) Reg)
+(rule (load_ext_name name offset _dist)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.LoadExtName dst name offset))))
+    (writable_reg_to_reg dst)))
+
+;; Move a value out of a fixed physical register.
+(decl gen_mov_from_preg (PReg) Reg)
+(rule (gen_mov_from_preg preg)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.MovFromPReg dst preg))))
+    (writable_reg_to_reg dst)))
+
+
+(decl pure trusted_flags () MemFlagsData)
+(extern constructor trusted_flags trusted_flags)
+
+
+;;;; Call helpers ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(decl call_impl (BoxCallInfo) SideEffectNoResult)
+(rule (call_impl info) (SideEffectNoResult.Inst (MInst.Call info)))
+
+(decl call_ind_impl (BoxCallIndInfo) SideEffectNoResult)
+(rule (call_ind_impl info) (SideEffectNoResult.Inst (MInst.CallInd info)))
+
+(decl return_call_impl (BoxReturnCallInfo) SideEffectNoResult)
+(rule (return_call_impl info) (SideEffectNoResult.Inst (MInst.ReturnCall info)))
+
+(decl return_call_ind_impl (BoxReturnCallIndInfo) SideEffectNoResult)
+(rule (return_call_ind_impl info) (SideEffectNoResult.Inst (MInst.ReturnCallInd info)))
+
+
+(decl loa_label_address (MachLabel) Reg)
+(rule (loa_label_address label)
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.LabelAddress dst label))))
+    (writable_reg_to_reg dst)))

@@ -378,6 +378,68 @@ impl CompiledBlob {
                         modify_inst32(jalr_addr, |jalr| (jalr & 0xFFFFF) | (lo12 << 20));
                     }
                 }
+                Reloc::LArchBranch26 => {
+                    let what = relocation_target_addr(name, addend);
+                    let diff = ((what as isize) - (at as isize)) >> 2;
+                    assert!(
+                        (diff >> 25 == -1) || (diff >> 25 == 0),
+                        "loongarch branch out of range in JIT"
+                    );
+                    let val = (diff as u32) & ((1 << 26) - 1);
+                    let at = at as *mut u32;
+                    unsafe {
+                        modify_inst32(at, |inst| {
+                            (inst & 0xfc00_0000)
+                                | ((val & 0xffff) << 10)
+                                | ((val >> 16) & 0x3ff)
+                        });
+                    }
+                }
+                Reloc::LArchBranch16 => {
+                    let what = relocation_target_addr(name, addend);
+                    let diff = ((what as isize) - (at as isize)) >> 2;
+                    assert!((diff >> 15 == -1) || (diff >> 15 == 0));
+                    let val = (diff as u32) & 0xffff;
+                    let at = at as *mut u32;
+                    unsafe {
+                        modify_inst32(at, |inst| {
+                            (inst & !(0xffff << 10)) | (val << 10)
+                        });
+                    }
+                }
+                Reloc::LArchBranch21 => {
+                    let what = relocation_target_addr(name, addend);
+                    let diff = ((what as isize) - (at as isize)) >> 2;
+                    assert!((diff >> 20 == -1) || (diff >> 20 == 0));
+                    let val = (diff as u32) & ((1 << 21) - 1);
+                    let at = at as *mut u32;
+                    unsafe {
+                        modify_inst32(at, |inst| {
+                            (inst & !((0xffff << 10) | 0x1f))
+                                | ((val & 0xffff) << 10)
+                                | ((val >> 16) & 0x1f)
+                        });
+                    }
+                }
+                Reloc::LArchPcalaHi20 => {
+                    let what = relocation_target_addr(name, addend);
+                    let pcrel = i32::try_from((what as isize) - (at as isize)).unwrap();
+                    let hi = ((pcrel.wrapping_add(0x800) >> 12) as u32) & 0xfffff;
+                    let at = at as *mut u32;
+                    unsafe {
+                        modify_inst32(at, |inst| (inst & !(0xfffff << 5)) | (hi << 5));
+                    }
+                }
+                Reloc::LArchPcalaLo12 => {
+                    // The low 12 bits are the absolute low bits of the symbol,
+                    // matching the linker's R_LARCH_PCALA_LO12 semantics.
+                    let what = relocation_target_addr(name, addend);
+                    let lo = (what as u32) & 0xfff;
+                    let at = at as *mut u32;
+                    unsafe {
+                        modify_inst32(at, |inst| (inst & !(0xfff << 10)) | (lo << 10));
+                    }
+                }
                 Reloc::PulleyPcRel => {
                     let what = relocation_target_addr(name, addend);
                     let pcrel = i32::try_from((what as isize) - (at as isize)).unwrap();

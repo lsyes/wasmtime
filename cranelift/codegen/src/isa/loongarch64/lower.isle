@@ -1,0 +1,877 @@
+;; LoongArch64 instruction selection and CLIF-to-MachInst lowering.
+;;
+;; The main lowering constructor term: takes a clif `Inst` and returns the
+;; register(s) within which the lowered instruction's result values live.
+(decl partial lower (Inst) InstOutput)
+
+;;;; Rules for `iconst` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (iconst ty (u64_from_imm64 n)))
+  (value_reg (loa_iconst ty n)))
+
+;;;; Rules for `f32const` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (f32const _ (u32_from_ieee32 n)))
+  (value_reg (loa_fconst32 n)))
+
+;;;; Rules for `f64const` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (f64const _ (u64_from_ieee64 n)))
+  (value_reg (loa_fconst64 n)))
+
+;;;; Rules for `iadd` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (iadd (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.AddW) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (iadd $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.AddD) (put_in_reg x) (put_in_reg y))))
+
+;; Add a 12-bit signed immediate.
+(rule 2 (lower (iadd (ty_int _) x (i64_from_iconst n)))
+  (if-let imm (imm12_from_i64 n))
+  (value_reg (loa_alu_rri12 (AluOPRRI.AddiD) (put_in_reg x) imm)))
+
+;;;; Rules for `isub` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (isub (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SubW) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (isub $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SubD) (put_in_reg x) (put_in_reg y))))
+
+;;;; Rules for `imul` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (imul (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.MulW) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (imul $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.MulD) (put_in_reg x) (put_in_reg y))))
+
+;;;; Rules for `umulhi` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (umulhi (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.MulhWu) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (umulhi $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.MulhDu) (put_in_reg x) (put_in_reg y))))
+
+;;;; Rules for `smulhi` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (smulhi (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.MulhW) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (smulhi $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.MulhD) (put_in_reg x) (put_in_reg y))))
+
+;;;; Rules for `udiv`/`sdiv`/`urem`/`srem` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (udiv (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.DivWu) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
+
+(rule 1 (lower (udiv $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.DivDu) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
+
+(rule 0 (lower (sdiv (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.DivW)
+    (put_in_reg x)
+    (safe_sdiv_divisor ty (put_in_reg x) (put_in_reg y)))))
+
+(rule 1 (lower (sdiv $I64 x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.DivD)
+    (put_in_reg x)
+    (safe_sdiv_divisor $I64 (put_in_reg x) (put_in_reg y)))))
+
+(rule 0 (lower (urem (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.ModWu) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
+
+(rule 1 (lower (urem $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.ModDu) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
+
+(rule 0 (lower (srem (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.ModW) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
+
+(rule 1 (lower (srem $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.ModD) (put_in_reg x) (nonzero_divisor (put_in_reg y)))))
+
+;; Traps if the divisor is zero, otherwise returns the divisor.
+(decl nonzero_divisor (Reg) Reg)
+(rule (nonzero_divisor val)
+  (let ((_ InstOutput (gen_trapif
+                        (cmp_eqz val)
+                        (TrapCode.INTEGER_DIVISION_BY_ZERO))))
+    val))
+
+;; Check the two trapping conditions for signed division: a zero divisor, and
+;; `INT_MIN / -1` (which overflows).
+(decl safe_sdiv_divisor (Type Reg Reg) Reg)
+(rule (safe_sdiv_divisor ty x y)
+  (let ((y Reg (nonzero_divisor y))
+        (min Reg (loa_iconst $I64 (u64_wrapping_shl
+                                    0xffffffffffffffff
+                                    (u32_wrapping_sub (ty_bits ty) 1))))
+        (neg1 Reg (loa_iconst $I64 0xffffffffffffffff))
+        (x_is_min Reg (loa_alu_rri12
+          (AluOPRRI.Slti)
+          (loa_alu_rrr (AluOPRRR.Xor) x min)
+          (imm12 1)))
+        (y_is_neg1 Reg (loa_alu_rri12
+          (AluOPRRI.Slti)
+          (loa_alu_rrr (AluOPRRR.Xor) y neg1)
+          (imm12 1)))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.And) x_is_min y_is_neg1))
+        (_ InstOutput (gen_trapif
+                        (cmp_nez ovf)
+                        (TrapCode.INTEGER_OVERFLOW))))
+    y))
+
+;;;; Rules for `ineg` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (ineg (fits_in_32 (ty_int ty)) x))
+  (value_reg (loa_alu_rrr (AluOPRRR.SubW) (zero_reg) (put_in_reg x))))
+
+(rule 1 (lower (ineg $I64 x))
+  (value_reg (loa_alu_rrr (AluOPRRR.SubD) (zero_reg) (put_in_reg x))))
+
+;;;; Rules for `iabs` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (iabs (fits_in_64 (ty_int ty)) x))
+  (let ((v Reg (sext x))
+        (neg Reg (loa_alu_rrr (AluOPRRR.SubD) (zero_reg) v))
+        (cond Reg (loa_alu_rrr (AluOPRRR.Slt) v (zero_reg))))
+    (value_reg (loa_select cond neg v))))
+
+;;;; Rules for `band`/`bor`/`bxor` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (band (fits_in_64 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.And) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (band (ty_int _) x (i64_from_iconst n)))
+  (if-let imm (imm12_from_u12 n))
+  (value_reg (loa_alu_rri12 (AluOPRRI.Andi) (put_in_reg x) imm)))
+
+(rule 0 (lower (bor (fits_in_64 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.Or) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (bor (ty_int _) x (i64_from_iconst n)))
+  (if-let imm (imm12_from_u12 n))
+  (value_reg (loa_alu_rri12 (AluOPRRI.Ori) (put_in_reg x) imm)))
+
+(rule 0 (lower (bxor (fits_in_64 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.Xor) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (bxor (ty_int _) x (i64_from_iconst n)))
+  (if-let imm (imm12_from_u12 n))
+  (value_reg (loa_alu_rri12 (AluOPRRI.Xori) (put_in_reg x) imm)))
+
+;;;; Rules for `bnot` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (bnot (fits_in_64 (ty_int ty)) x))
+  (value_reg (loa_alu_rrr (AluOPRRR.Nor) (put_in_reg x) (zero_reg))))
+
+;;;; Rules for `rotl`/`rotr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (rotr (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.RotrW) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (rotr $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.RotrD) (put_in_reg x) (put_in_reg y))))
+
+(rule 0 (lower (rotl (fits_in_32 (ty_int ty)) x y))
+  (let ((neg Reg (loa_alu_rrr (AluOPRRR.SubW) (zero_reg) (put_in_reg y))))
+    (value_reg (loa_alu_rrr (AluOPRRR.RotrW) (put_in_reg x) neg))))
+
+(rule 1 (lower (rotl $I64 x y))
+  (let ((neg Reg (loa_alu_rrr (AluOPRRR.SubW) (zero_reg) (put_in_reg y))))
+    (value_reg (loa_alu_rrr (AluOPRRR.RotrD) (put_in_reg x) neg))))
+
+;;;; Rules for `ishl`/`ushr`/`sshr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (ishl (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SllW) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (ishl $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SllD) (put_in_reg x) (put_in_reg y))))
+
+(rule 2 (lower (ishl (fits_in_32 (ty_int ty)) x (i64_from_iconst n)))
+  (if-let shamt (shift_imm_from_i64 n))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SlliW) (put_in_reg x) shamt)))
+
+(rule 3 (lower (ishl $I64 x (i64_from_iconst n)))
+  (if-let shamt (shift_imm_from_i64 n))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SlliD) (put_in_reg x) shamt)))
+
+(rule 0 (lower (ushr (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SrlW) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (ushr $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SrlD) (put_in_reg x) (put_in_reg y))))
+
+(rule 2 (lower (ushr (fits_in_32 (ty_int ty)) x (i64_from_iconst n)))
+  (if-let shamt (shift_imm_from_i64 n))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SrliW) (put_in_reg x) shamt)))
+
+(rule 3 (lower (ushr $I64 x (i64_from_iconst n)))
+  (if-let shamt (shift_imm_from_i64 n))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SrliD) (put_in_reg x) shamt)))
+
+(rule 0 (lower (sshr (fits_in_32 (ty_int ty)) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SraW) (put_in_reg x) (put_in_reg y))))
+
+(rule 1 (lower (sshr $I64 x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.SraD) (put_in_reg x) (put_in_reg y))))
+
+(rule 2 (lower (sshr (fits_in_32 (ty_int ty)) x (i64_from_iconst n)))
+  (if-let shamt (shift_imm_from_i64 n))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SraiW) (put_in_reg x) shamt)))
+
+(rule 3 (lower (sshr $I64 x (i64_from_iconst n)))
+  (if-let shamt (shift_imm_from_i64 n))
+  (value_reg (loa_alu_rrshift (AluOPRRShift.SraiD) (put_in_reg x) shamt)))
+
+;;;; Rules for `clz`/`ctz`/`cls` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (clz (fits_in_32 (ty_int ty)) x))
+  (value_reg (loa_unary (UnaryOP.ClzW) (put_in_reg x))))
+
+(rule 1 (lower (clz $I64 x))
+  (value_reg (loa_unary (UnaryOP.ClzD) (put_in_reg x))))
+
+(rule 0 (lower (ctz (fits_in_32 (ty_int ty)) x))
+  (value_reg (loa_unary (UnaryOP.CtzW) (put_in_reg x))))
+
+(rule 1 (lower (ctz $I64 x))
+  (value_reg (loa_unary (UnaryOP.CtzD) (put_in_reg x))))
+
+(rule (lower (cls (fits_in_64 (ty_int ty)) x))
+  (let ((v Reg (sext x))
+        (neg Reg (loa_alu_rrr (AluOPRRR.Slt) v (zero_reg)))
+        (inv Reg (loa_alu_rrr (AluOPRRR.Xor) v (loa_iconst $I64 -1)))
+        (masked Reg (loa_select neg inv v))
+        (cnt Reg (loa_unary (UnaryOP.ClzD) masked)))
+    ;; `clz` counted the full register width; account for the value width and
+    ;; that the sign bit does not count.
+    (value_reg (loa_alu_rri12
+      (AluOPRRI.AddiD)
+      cnt
+      (imm12_shifted ty)))))
+
+(decl imm12_shifted (Type) Imm12)
+(rule (imm12_shifted $I8) (imm12 -57))
+(rule (imm12_shifted $I16) (imm12 -49))
+(rule (imm12_shifted $I32) (imm12 -33))
+(rule (imm12_shifted $I64) (imm12 -1))
+
+;;;; Rules for `popcnt` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (popcnt (fits_in_64 (ty_int ty)) x))
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.Popcnt dst (put_in_reg x) ty))))
+    (value_reg (writable_reg_to_reg dst))))
+
+;;;; Rules for `bswap` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (bswap $I16 x))
+  (let ((v Reg (loa_unary (UnaryOP.Revb2h) (put_in_reg x))))
+    (value_reg (loa_extend v $I16 $I64 false))))
+
+(rule 0 (lower (bswap $I32 x))
+  (let ((v Reg (loa_unary (UnaryOP.Revb2w) (put_in_reg x))))
+    (value_reg (loa_extend v $I32 $I64 true))))
+
+(rule 1 (lower (bswap $I64 x))
+  (value_reg (loa_unary (UnaryOP.RevbD) (put_in_reg x))))
+
+;;;; Rules for `bitrev` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (bitrev $I8 x))
+  (value_reg (loa_extend (loa_unary (UnaryOP.BitrevW) (put_in_reg x)) $I32 $I64 false)))
+
+(rule 0 (lower (bitrev $I16 x))
+  (value_reg (loa_extend (loa_unary (UnaryOP.BitrevW) (put_in_reg x)) $I32 $I64 false)))
+
+(rule 0 (lower (bitrev $I32 x))
+  (value_reg (loa_extend (loa_unary (UnaryOP.BitrevW) (put_in_reg x)) $I32 $I64 true)))
+
+(rule 1 (lower (bitrev $I64 x))
+  (value_reg (loa_unary (UnaryOP.BitrevD) (put_in_reg x))))
+
+;;;; Rules for `bmask` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (bmask (fits_in_64 (ty_int ty)) x))
+  (let ((one Reg (loa_iconst $I64 1))
+        (shamt Reg (loa_alu_rri12
+          (AluOPRRI.Andi)
+          (put_in_reg x)
+          (imm12_mask ty)))
+        (shifted Reg (loa_alu_rrr (AluOPRRR.SllD) one shamt)))
+    (value_reg (loa_alu_rri12 (AluOPRRI.AddiD) shifted (imm12 -1)))))
+
+(decl imm12_mask (Type) Imm12)
+(rule (imm12_mask $I8) (imm12 7))
+(rule (imm12_mask $I16) (imm12 15))
+(rule (imm12_mask $I32) (imm12 31))
+(rule (imm12_mask $I64) (imm12 63))
+
+;;;; Rules for `select`/`bitselect`/`select_spectre_guard` ;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (select (fits_in_64 (ty_int ty)) cond x y))
+  (value_reg (loa_select
+    (put_in_reg cond)
+    (put_in_reg x)
+    (put_in_reg y))))
+
+(rule 1 (lower (select (ty_scalar_float ty) cond x y))
+  (value_reg (loa_fselect
+    ty
+    (put_in_reg cond)
+    (put_in_reg x)
+    (put_in_reg y))))
+
+(rule 0 (lower (select_spectre_guard (fits_in_64 (ty_int ty)) cond x y))
+  (value_reg (loa_select
+    (put_in_reg cond)
+    (put_in_reg x)
+    (put_in_reg y))))
+
+(rule (lower (bitselect (fits_in_64 (ty_int ty)) c x y))
+  (let ((mask Reg (put_in_reg c))
+        (a Reg (loa_alu_rrr (AluOPRRR.And) (put_in_reg x) mask))
+        (b Reg (loa_alu_rrr (AluOPRRR.Andn) (put_in_reg y) mask)))
+    (value_reg (loa_alu_rrr (AluOPRRR.Or) a b))))
+
+;;;; Rules for `icmp` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (icmp _ cc x @ (value_type (fits_in_64 ty)) y))
+  (lower_icmp cc x y))
+
+(decl lower_icmp (IntCC Value Value) InstOutput)
+(rule 0 (lower_icmp cc x y)
+  (output (lower_int_compare (icmp_to_int_compare cc x y))))
+
+(decl lower_int_compare (IntegerCompare) ValueRegs)
+
+(rule 1 (lower_icmp (IntCC.SignedLessThan) x (i64_from_iconst n))
+  (if-let imm (imm12_from_i64 n))
+  (value_reg (loa_alu_rri12 (AluOPRRI.Slti) (sext x) imm)))
+
+;; Unsigned compare against a 12-bit immediate: use `sltiu`-equivalent via
+;; `sltu` with a materialized constant (kept simple).
+(rule (lower_int_compare (int_compare_decompose (IntCC.Equal) x y))
+  (value_reg (loa_alu_rri12
+    (AluOPRRI.Slti)
+    (loa_alu_rrr (AluOPRRR.Xor) x y)
+    (imm12 1))))
+(rule (lower_int_compare (int_compare_decompose (IntCC.NotEqual) x y))
+  (value_reg (loa_alu_rrr
+    (AluOPRRR.Sltu)
+    (zero_reg)
+    (loa_alu_rrr (AluOPRRR.Xor) x y))))
+(rule (lower_int_compare (int_compare_decompose (IntCC.SignedLessThan) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.Slt) x y)))
+(rule (lower_int_compare (int_compare_decompose (IntCC.UnsignedLessThan) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.Sltu) x y)))
+(rule (lower_int_compare (int_compare_decompose (IntCC.SignedGreaterThan) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.Slt) y x)))
+(rule (lower_int_compare (int_compare_decompose (IntCC.UnsignedGreaterThan) x y))
+  (value_reg (loa_alu_rrr (AluOPRRR.Sltu) y x)))
+(rule (lower_int_compare (int_compare_decompose (IntCC.SignedLessThanOrEqual) x y))
+  (value_reg (loa_alu_rri12
+    (AluOPRRI.Xori)
+    (loa_alu_rrr (AluOPRRR.Slt) y x)
+    (imm12 1))))
+(rule (lower_int_compare (int_compare_decompose (IntCC.UnsignedLessThanOrEqual) x y))
+  (value_reg (loa_alu_rri12
+    (AluOPRRI.Xori)
+    (loa_alu_rrr (AluOPRRR.Sltu) y x)
+    (imm12 1))))
+(rule (lower_int_compare (int_compare_decompose (IntCC.SignedGreaterThanOrEqual) x y))
+  (value_reg (loa_alu_rri12
+    (AluOPRRI.Xori)
+    (loa_alu_rrr (AluOPRRR.Slt) x y)
+    (imm12 1))))
+(rule (lower_int_compare (int_compare_decompose (IntCC.UnsignedGreaterThanOrEqual) x y))
+  (value_reg (loa_alu_rri12
+    (AluOPRRI.Xori)
+    (loa_alu_rrr (AluOPRRR.Sltu) x y)
+    (imm12 1))))
+
+;;;; Rules for `fcmp` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (fcmp _ cc x @ (value_type (ty_scalar_float ty)) y))
+  (value_reg (gen_fcmp cc ty x y)))
+
+;;;; Rules for overflow arithmetic ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 1 (lower (uadd_overflow_trap $I64 x y tc))
+  (let ((sum Reg (loa_alu_rrr (AluOPRRR.AddD) (put_in_reg x) (put_in_reg y)))
+        (_ InstOutput (gen_trapif
+          (int_compare (IntCC.UnsignedLessThan) sum (put_in_reg x))
+          tc)))
+    (value_reg sum)))
+
+(rule 0 (lower (uadd_overflow_trap (fits_in_32 (ty_int ty)) x y tc))
+  (let ((x64 Reg (zext x))
+        (y64 Reg (zext y))
+        (sum Reg (loa_alu_rrr (AluOPRRR.AddD) x64 y64))
+        (hi Reg (loa_alu_rrshift (AluOPRRShift.SrliD) sum (shift32 ty)))
+        (_ InstOutput (gen_trapif (cmp_nez hi) tc)))
+    (value_reg sum)))
+
+(decl shift32 (Type) u8)
+(rule (shift32 $I8) 8)
+(rule (shift32 $I16) 16)
+(rule (shift32 $I32) 32)
+
+(rule 0 (lower (uadd_overflow $I64 x y))
+  (let ((sum Reg (loa_alu_rrr (AluOPRRR.AddD) (put_in_reg x) (put_in_reg y)))
+        (carry Reg (loa_alu_rrr (AluOPRRR.Sltu) sum (put_in_reg x))))
+    (output_pair (value_reg sum) (value_reg carry))))
+
+(rule 1 (lower (uadd_overflow $I32 x y))
+  (let ((x64 Reg (zext x))
+        (y64 Reg (zext y))
+        (sum Reg (loa_alu_rrr (AluOPRRR.AddD) x64 y64))
+        (carry Reg (loa_alu_rrshift (AluOPRRShift.SrliD) sum 32)))
+    (output_pair (value_reg sum) (value_reg carry))))
+
+(rule 0 (lower (sadd_overflow $I64 x y))
+  (let ((sum Reg (loa_alu_rrr (AluOPRRR.AddD) (put_in_reg x) (put_in_reg y)))
+        (t1 Reg (loa_alu_rrr (AluOPRRR.Xor) (put_in_reg x) sum))
+        (t2 Reg (loa_alu_rrr (AluOPRRR.Xor) (put_in_reg y) sum))
+        (t3 Reg (loa_alu_rrr (AluOPRRR.And) t1 t2))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.Slt) t3 (zero_reg))))
+    (output_pair (value_reg sum) (value_reg ovf))))
+
+(rule 1 (lower (sadd_overflow (fits_in_32 (ty_int ty)) x y))
+  (let ((sum64 Reg (loa_alu_rrr (AluOPRRR.AddD) (sext x) (sext y)))
+        (sumw Reg (loa_alu_rrr (AluOPRRR.AddW) (sext x) (sext y)))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg)
+          (loa_alu_rrr (AluOPRRR.Xor) sum64 sumw))))
+    (output_pair (value_reg sumw) (value_reg ovf))))
+
+(rule 0 (lower (ssub_overflow $I64 x y))
+  (let ((diff Reg (loa_alu_rrr (AluOPRRR.SubD) (put_in_reg x) (put_in_reg y)))
+        (t1 Reg (loa_alu_rrr (AluOPRRR.Xor) (put_in_reg x) (put_in_reg y)))
+        (t2 Reg (loa_alu_rrr (AluOPRRR.Xor) (put_in_reg x) diff))
+        (t3 Reg (loa_alu_rrr (AluOPRRR.And) t1 t2))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.Slt) t3 (zero_reg))))
+    (output_pair (value_reg diff) (value_reg ovf))))
+
+(rule 1 (lower (ssub_overflow (fits_in_32 (ty_int ty)) x y))
+  (let ((diff64 Reg (loa_alu_rrr (AluOPRRR.SubD) (sext x) (sext y)))
+        (diffw Reg (loa_alu_rrr (AluOPRRR.SubW) (sext x) (sext y)))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg)
+          (loa_alu_rrr (AluOPRRR.Xor) diff64 diffw))))
+    (output_pair (value_reg diffw) (value_reg ovf))))
+
+(rule 0 (lower (usub_overflow $I64 x y))
+  (let ((diff Reg (loa_alu_rrr (AluOPRRR.SubD) (put_in_reg x) (put_in_reg y)))
+        (borrow Reg (loa_alu_rrr (AluOPRRR.Sltu) (put_in_reg x) (put_in_reg y))))
+    (output_pair (value_reg diff) (value_reg borrow))))
+
+(rule 1 (lower (usub_overflow (fits_in_32 (ty_int ty)) x y))
+  (let ((diff Reg (loa_alu_rrr (AluOPRRR.SubW) (put_in_reg x) (put_in_reg y)))
+        (borrow Reg (loa_alu_rrr (AluOPRRR.Sltu) (put_in_reg x) (put_in_reg y))))
+    (output_pair (value_reg diff) (value_reg borrow))))
+
+(rule 0 (lower (umul_overflow $I64 x y))
+  (let ((lo Reg (loa_alu_rrr (AluOPRRR.MulD) (put_in_reg x) (put_in_reg y)))
+        (hi Reg (loa_alu_rrr (AluOPRRR.MulhDu) (put_in_reg x) (put_in_reg y)))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg) hi)))
+    (output_pair (value_reg lo) (value_reg ovf))))
+
+(rule 1 (lower (umul_overflow (fits_in_32 (ty_int ty)) x y))
+  (let ((x64 Reg (zext x))
+        (y64 Reg (zext y))
+        (lo Reg (loa_alu_rrr (AluOPRRR.MulW) x64 y64))
+        (hi Reg (loa_alu_rrr (AluOPRRR.MulhWu) x64 y64))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg) hi)))
+    (output_pair (value_reg lo) (value_reg ovf))))
+
+(rule 0 (lower (smul_overflow $I64 x y))
+  (let ((lo Reg (loa_alu_rrr (AluOPRRR.MulD) (put_in_reg x) (put_in_reg y)))
+        (hi Reg (loa_alu_rrr (AluOPRRR.MulhD) (put_in_reg x) (put_in_reg y)))
+        (sign Reg (loa_alu_rrshift (AluOPRRShift.SraiD) lo 63))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg)
+          (loa_alu_rrr (AluOPRRR.Xor) hi sign))))
+    (output_pair (value_reg lo) (value_reg ovf))))
+
+(rule 1 (lower (smul_overflow (fits_in_32 (ty_int ty)) x y))
+  (let ((x64 Reg (sext x))
+        (y64 Reg (sext y))
+        (lo64 Reg (loa_alu_rrr (AluOPRRR.MulD) x64 y64))
+        (low Reg (loa_alu_rrr (AluOPRRR.MulW) x64 y64))
+        (ovf Reg (loa_alu_rrr (AluOPRRR.Sltu) (zero_reg)
+          (loa_alu_rrr (AluOPRRR.Xor) lo64 low))))
+    (output_pair (value_reg low) (value_reg ovf))))
+
+;;;; Rules for `umin`/`umax`/`smin`/`smax` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (umin (fits_in_64 (ty_int ty)) x y))
+  (let ((cond Reg (loa_alu_rrr (AluOPRRR.Sltu) (put_in_reg y) (put_in_reg x))))
+    (value_reg (loa_select cond (put_in_reg y) (put_in_reg x)))))
+
+(rule (lower (umax (fits_in_64 (ty_int ty)) x y))
+  (let ((cond Reg (loa_alu_rrr (AluOPRRR.Sltu) (put_in_reg y) (put_in_reg x))))
+    (value_reg (loa_select cond (put_in_reg x) (put_in_reg y)))))
+
+(rule (lower (smin (fits_in_64 (ty_int ty)) x y))
+  (let ((cond Reg (loa_alu_rrr (AluOPRRR.Slt) (put_in_reg y) (put_in_reg x))))
+    (value_reg (loa_select cond (put_in_reg y) (put_in_reg x)))))
+
+(rule (lower (smax (fits_in_64 (ty_int ty)) x y))
+  (let ((cond Reg (loa_alu_rrr (AluOPRRR.Slt) (put_in_reg y) (put_in_reg x))))
+    (value_reg (loa_select cond (put_in_reg x) (put_in_reg y)))))
+
+;;;; Rules for `uextend`/`sextend`/`ireduce` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (uextend (fits_in_64 to) x @ (value_type from)))
+  (value_reg (loa_extend (put_in_reg x) from to false)))
+
+(rule (lower (sextend (fits_in_64 to) x @ (value_type from)))
+  (value_reg (loa_extend (put_in_reg x) from to true)))
+
+(rule (lower (ireduce _ x @ (value_type (fits_in_64 _))))
+  (value_reg (put_in_reg x)))
+
+;;;; Rules for `bitcast` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (bitcast to _ x @ (value_type from)))
+  (if-let true (ty_equal (lane_type from) (lane_type to)))
+  (value_reg (loa_bitcast (put_in_reg x) from to)))
+
+(rule 1 (lower (bitcast $I32 _ x @ (value_type $I32)))
+  (value_reg (put_in_reg x)))
+
+(rule 1 (lower (bitcast $I64 _ x @ (value_type $I64)))
+  (value_reg (put_in_reg x)))
+
+;;;; Rules for float arithmetic ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (fadd (ty_scalar_float ty) x y))
+  (value_reg (loa_fpu_rrr (FpuOPRRR.Fadd) ty (put_in_reg x) (put_in_reg y))))
+
+(rule (lower (fsub (ty_scalar_float ty) x y))
+  (value_reg (loa_fpu_rrr (FpuOPRRR.Fsub) ty (put_in_reg x) (put_in_reg y))))
+
+(rule (lower (fmul (ty_scalar_float ty) x y))
+  (value_reg (loa_fpu_rrr (FpuOPRRR.Fmul) ty (put_in_reg x) (put_in_reg y))))
+
+(rule (lower (fdiv (ty_scalar_float ty) x y))
+  (value_reg (loa_fpu_rrr (FpuOPRRR.Fdiv) ty (put_in_reg x) (put_in_reg y))))
+
+(rule (lower (sqrt (ty_scalar_float ty) x))
+  (value_reg (loa_fpu_rr (FpuOPRR.Fsqrt) ty (put_in_reg x))))
+
+(rule (lower (fneg (ty_scalar_float ty) x))
+  (value_reg (loa_fpu_rr (FpuOPRR.Fneg) ty (put_in_reg x))))
+
+(rule (lower (fabs (ty_scalar_float ty) x))
+  (value_reg (loa_fpu_rr (FpuOPRR.Fabs) ty (put_in_reg x))))
+
+(rule (lower (fcopysign (ty_scalar_float ty) x y))
+  (value_reg (loa_fpu_rrr (FpuOPRRR.Fcopysign) ty (put_in_reg x) (put_in_reg y))))
+
+(rule (lower (fma (ty_scalar_float ty) x y z))
+  (value_reg (loa_fpu_rrrr
+    (FpuOPRRRR.Fmadd)
+    ty
+    (put_in_reg x)
+    (put_in_reg y)
+    (put_in_reg z))))
+
+;; WebAssembly `min`/`max` propagate NaNs, which is exactly what the `*a`
+;; (NaN-propagating) variants of LoongArch's FMIN/FMAX do.
+(rule (lower (fmin (ty_scalar_float ty) x y))
+  (value_reg (loa_fpu_rrr (FpuOPRRR.Fmina) ty (put_in_reg x) (put_in_reg y))))
+
+(rule (lower (fmax (ty_scalar_float ty) x y))
+  (value_reg (loa_fpu_rrr (FpuOPRRR.Fmaxa) ty (put_in_reg x) (put_in_reg y))))
+
+;;;; Rules for `fpromote`/`fdemote` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (fpromote $F64 x))
+  (value_reg (loa_fpu_rr (FpuOPRR.FcvtDS) $F32 (put_in_reg x))))
+
+(rule (lower (fdemote $F32 x))
+  (value_reg (loa_fpu_rr (FpuOPRR.FcvtSD) $F64 (put_in_reg x))))
+
+;;;; Rules for float <-> integer conversions ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (fcvt_to_sint (fits_in_64 to) x @ (value_type (ty_scalar_float from))))
+  (let ((rd WritableReg (temp_writable_reg to))
+        (_ Unit (emit (MInst.CvtFloatToInt rd (put_in_reg x) from to true false true))))
+    (value_reg (writable_reg_to_reg rd))))
+
+(rule (lower (fcvt_to_uint (fits_in_64 to) x @ (value_type (ty_scalar_float from))))
+  (let ((rd WritableReg (temp_writable_reg to))
+        (_ Unit (emit (MInst.CvtFloatToInt rd (put_in_reg x) from to false false true))))
+    (value_reg (writable_reg_to_reg rd))))
+
+(rule (lower (fcvt_to_sint_sat (fits_in_64 to) x @ (value_type (ty_scalar_float from))))
+  (let ((rd WritableReg (temp_writable_reg to))
+        (_ Unit (emit (MInst.CvtFloatToInt rd (put_in_reg x) from to true true false))))
+    (value_reg (writable_reg_to_reg rd))))
+
+(rule (lower (fcvt_to_uint_sat (fits_in_64 to) x @ (value_type (ty_scalar_float from))))
+  (let ((rd WritableReg (temp_writable_reg to))
+        (_ Unit (emit (MInst.CvtFloatToInt rd (put_in_reg x) from to false true false))))
+    (value_reg (writable_reg_to_reg rd))))
+
+(rule (lower (fcvt_from_sint (ty_scalar_float to) x @ (value_type from)))
+  (let ((rd WritableReg (temp_writable_reg to))
+        (_ Unit (emit (MInst.CvtIntToFloat rd (put_in_reg x) from to true))))
+    (value_reg (writable_reg_to_reg rd))))
+
+(rule (lower (fcvt_from_uint (ty_scalar_float to) x @ (value_type from)))
+  (let ((rd WritableReg (temp_writable_reg to))
+        (_ Unit (emit (MInst.CvtIntToFloat rd (put_in_reg x) from to false))))
+    (value_reg (writable_reg_to_reg rd))))
+
+;;;; Rules for `fcvt_to_sint`/`fcvt_to_uint` bounds (used by other backends) ;;;;
+
+;;;; Rules for loads ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 0 (lower (load ty (little_or_native_endian flags) addr offset))
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (loa_load
+          dst
+          (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))
+          ty
+          flags))))
+    (value_reg (writable_reg_to_reg dst))))
+
+(rule (lower (uload8 _ (little_or_native_endian flags) addr offset))
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.Load
+          dst
+          (LoadOP.LdBu)
+          flags
+          (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))))))
+    (value_reg (writable_reg_to_reg dst))))
+
+(rule (lower (sload8 _ (little_or_native_endian flags) addr offset))
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.Load
+          dst
+          (LoadOP.LdB)
+          flags
+          (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))))))
+    (value_reg (writable_reg_to_reg dst))))
+
+(rule (lower (uload16 _ (little_or_native_endian flags) addr offset))
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.Load
+          dst
+          (LoadOP.LdHu)
+          flags
+          (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))))))
+    (value_reg (writable_reg_to_reg dst))))
+
+(rule (lower (sload16 _ (little_or_native_endian flags) addr offset))
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.Load
+          dst
+          (LoadOP.LdH)
+          flags
+          (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))))))
+    (value_reg (writable_reg_to_reg dst))))
+
+(rule (lower (uload32 _ (little_or_native_endian flags) addr offset))
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.Load
+          dst
+          (LoadOP.LdWu)
+          flags
+          (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))))))
+    (value_reg (writable_reg_to_reg dst))))
+
+(rule (lower (sload32 _ (little_or_native_endian flags) addr offset))
+  (let ((dst WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.Load
+          dst
+          (LoadOP.LdW)
+          flags
+          (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))))))
+    (value_reg (writable_reg_to_reg dst))))
+
+;;;; Rules for stores ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (store (little_or_native_endian flags)
+                    src @ (value_type ty) addr offset))
+  (side_effect (SideEffectNoResult.Inst
+    (loa_store
+      (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))
+      ty
+      (put_in_reg src)
+      flags))))
+
+(rule (lower (istore8 (little_or_native_endian flags) src addr offset))
+  (side_effect (SideEffectNoResult.Inst
+    (MInst.Store
+      (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))
+      (StoreOP.StB)
+      flags
+      (put_in_reg src)))))
+
+(rule (lower (istore16 (little_or_native_endian flags) src addr offset))
+  (side_effect (SideEffectNoResult.Inst
+    (MInst.Store
+      (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))
+      (StoreOP.StH)
+      flags
+      (put_in_reg src)))))
+
+(rule (lower (istore32 (little_or_native_endian flags) src addr offset))
+  (side_effect (SideEffectNoResult.Inst
+    (MInst.Store
+      (amode_reg_offset (put_in_reg addr) (offset32_to_i32 offset))
+      (StoreOP.StW)
+      flags
+      (put_in_reg src)))))
+
+;;;; Rules for stack loads/stores ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (stack_addr ty ss offset))
+  (value_reg (gen_stack_addr ss offset)))
+
+;;;; Rules for `symbol_value`/`func_addr` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (symbol_value _ (symbol_value_data name (RelocDistance.Far) offset)))
+  (value_reg (load_ext_name name offset (RelocDistance.Far))))
+
+(rule (lower (symbol_value _ (symbol_value_data name (RelocDistance.Near) offset)))
+  (value_reg (load_ext_name name offset (RelocDistance.Near))))
+
+(rule (lower (func_addr _ (func_ref_data _ name dist _)))
+  (value_reg (load_ext_name name 0 dist)))
+
+;;;; Rules for get_{frame,stack}_pointer and get_return_address ;;;;;;;;;;;;;;;;
+
+(rule (lower (get_frame_pointer _))
+  (value_reg (gen_mov_from_preg (fp_preg))))
+
+(rule (lower (get_stack_pointer _))
+  (value_reg (gen_mov_from_preg (sp_preg))))
+
+(rule (lower (get_return_address _))
+  (value_reg (load_ra)))
+
+;;;; Rules for traps ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (trap tc))
+  (side_effect (SideEffectNoResult.Inst (MInst.Udf tc))))
+
+(rule (lower (trapz v tc))
+  (gen_trapif (cmp_eqz (sext v)) tc))
+
+(rule (lower (trapnz v tc))
+  (gen_trapif (cmp_nez (sext v)) tc))
+
+(rule (lower (debugtrap))
+  (side_effect (SideEffectNoResult.Inst (MInst.Ebreak))))
+
+(rule (lower (sequence_point))
+  (side_effect (SideEffectNoResult.Inst (MInst.SequencePoint))))
+
+;;;; Rules for calls ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 1 (lower (call (func_ref_data sig_ref name (RelocDistance.Near) patchable) args))
+  (let ((output ValueRegsVec (gen_call_output sig_ref))
+        (abi Sig (abi_sig sig_ref))
+        (uses CallArgList (gen_call_args abi args))
+        (defs CallRetList (gen_call_rets abi output))
+        (info BoxCallInfo (gen_call_info abi name uses defs (try_call_none) patchable))
+        (_ Unit (emit_side_effect (call_impl info))))
+    output))
+
+(rule (lower (call (func_ref_data sig_ref name dist false) args))
+  (let ((output ValueRegsVec (gen_call_output sig_ref))
+        (abi Sig (abi_sig sig_ref))
+        (uses CallArgList (gen_call_args abi args))
+        (defs CallRetList (gen_call_rets abi output))
+        (target Reg (load_ext_name name 0 dist))
+        (info BoxCallIndInfo (gen_call_ind_info abi target uses defs (try_call_none)))
+        (_ Unit (emit_side_effect (call_ind_impl info))))
+    output))
+
+(rule (lower (call_indirect sig_ref ptr args))
+  (let ((output ValueRegsVec (gen_call_output sig_ref))
+        (abi Sig (abi_sig sig_ref))
+        (target Reg (put_in_reg ptr))
+        (uses CallArgList (gen_call_args abi args))
+        (defs CallRetList (gen_call_rets abi output))
+        (info BoxCallIndInfo (gen_call_ind_info abi target uses defs (try_call_none)))
+        (_ Unit (emit_side_effect (call_ind_impl info))))
+    output))
+
+;;;; Rules for `return_call` and `return_call_indirect` ;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 1 (lower (return_call (func_ref_data sig_ref name (RelocDistance.Near) false) args))
+  (let ((abi Sig (abi_sig sig_ref))
+        (uses CallArgList (gen_return_call_args abi args))
+        (info BoxReturnCallInfo (gen_return_call_info abi name uses)))
+    (side_effect (return_call_impl info))))
+
+(rule (lower (return_call (func_ref_data sig_ref name dist false) args))
+  (let ((abi Sig (abi_sig sig_ref))
+        (uses CallArgList (gen_return_call_args abi args))
+        (target Reg (load_ext_name name 0 dist))
+        (info BoxReturnCallIndInfo (gen_return_call_ind_info abi target uses)))
+    (side_effect (return_call_ind_impl info))))
+
+(rule (lower (return_call_indirect sig_ref ptr args))
+  (let ((abi Sig (abi_sig sig_ref))
+        (target Reg (put_in_reg ptr))
+        (uses CallArgList (gen_return_call_args abi args))
+        (info BoxReturnCallIndInfo (gen_return_call_ind_info abi target uses)))
+    (side_effect (return_call_ind_impl info))))
+
+;;;; Rules for `return` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; N.B.: the `ret` itself is generated by the ABI.
+(rule (lower (return args))
+  (lower_return args))
+
+;;;; Rules for exception-related ops (unsupported) ;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;;;; Rules for branches ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;;;; Rules for `try_call` and `try_call_indirect` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule 1 (lower_branch (try_call (func_ref_data sig_ref name (RelocDistance.Near) patchable) args et) targets)
+  (let ((abi Sig (abi_sig sig_ref))
+        (trycall OptionTryCallInfo (try_call_info et targets))
+        (uses CallArgList (gen_call_args abi args))
+        (defs CallRetList (gen_try_call_rets abi))
+        (info BoxCallInfo (gen_call_info abi name uses defs trycall patchable)))
+    (emit_side_effect (call_impl info))))
+
+(rule (lower_branch (try_call (func_ref_data sig_ref name dist false) args et) targets)
+  (let ((abi Sig (abi_sig sig_ref))
+        (trycall OptionTryCallInfo (try_call_info et targets))
+        (uses CallArgList (gen_call_args abi args))
+        (defs CallRetList (gen_try_call_rets abi))
+        (target Reg (load_ext_name name 0 dist))
+        (info BoxCallIndInfo (gen_call_ind_info abi target uses defs trycall)))
+    (emit_side_effect (call_ind_impl info))))
+
+(rule (lower_branch (try_call_indirect ptr args et) targets)
+  (if-let (exception_sig sig_ref) et)
+  (let ((abi Sig (abi_sig sig_ref))
+        (trycall OptionTryCallInfo (try_call_info et targets))
+        (target Reg (put_in_reg ptr))
+        (uses CallArgList (gen_call_args abi args))
+        (defs CallRetList (gen_try_call_rets abi))
+        (info BoxCallIndInfo (gen_call_ind_info abi target uses defs trycall)))
+    (emit_side_effect (call_ind_impl info))))
+
+
+;;;; Rules for `get_exception_handler_address` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (get_exception_handler_address _ block (u64_from_imm64 idx)))
+  (let ((succ_label MachLabel (block_exn_successor_label block idx)))
+    (value_reg (loa_label_address succ_label))))

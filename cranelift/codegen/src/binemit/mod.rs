@@ -143,6 +143,22 @@ pub enum Reloc {
     /// s390x TLS GDCall - marker to enable optimization of TLS calls
     S390xTlsGdCall,
 
+    /// LoongArch 26-bit PC-relative branch (`b`/`bl`).
+    LArchBranch26,
+
+    /// LoongArch 16-bit PC-relative conditional branch.
+    LArchBranch16,
+
+    /// LoongArch 21-bit PC-relative conditional branch.
+    LArchBranch21,
+
+    /// LoongArch `pcaddu12i` PC-relative high-20 relocation
+    /// (`R_LARCH_PCALA_HI20`).
+    LArchPcalaHi20,
+
+    /// LoongArch PC-relative low-12 relocation (`R_LARCH_PCALA_LO12`).
+    LArchPcalaLo12,
+
     /// Pulley - a relocation which is a pc-relative offset.
     PulleyPcRel,
 
@@ -188,7 +204,12 @@ impl Reloc {
             | Self::RiscvGotHi20
             | Self::RiscvPCRelHi20
             | Self::PulleyPcRel
-            | Self::PulleyCallIndirectHost => 4,
+            | Self::PulleyCallIndirectHost
+            | Self::LArchBranch26
+            | Self::LArchBranch16
+            | Self::LArchBranch21
+            | Self::LArchPcalaHi20
+            | Self::LArchPcalaLo12 => 4,
             // The `lea` displacement and the `call` after it. The linker rewrites
             // the whole general-dynamic sequence when it relaxes it.
             Self::ElfX86_64TlsGd => 12,
@@ -217,6 +238,11 @@ impl fmt::Display for Reloc {
             Self::X86SecRel => write!(f, "SecRel"),
             Self::Arm32Call | Self::Arm64Call => write!(f, "Call"),
             Self::RiscvCallPlt => write!(f, "RiscvCallPlt"),
+            Self::LArchBranch26 => write!(f, "LArchBranch26"),
+            Self::LArchBranch16 => write!(f, "LArchBranch16"),
+            Self::LArchBranch21 => write!(f, "LArchBranch21"),
+            Self::LArchPcalaHi20 => write!(f, "LArchPcalaHi20"),
+            Self::LArchPcalaLo12 => write!(f, "LArchPcalaLo12"),
             Self::RiscvTlsGdHi20 => write!(f, "RiscvTlsGdHi20"),
             Self::RiscvGotHi20 => write!(f, "RiscvGotHi20"),
             Self::RiscvPCRelHi20 => write!(f, "RiscvPCRelHi20"),
