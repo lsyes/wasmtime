@@ -30,7 +30,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "loongarch64")))]
 mod callgrind {
     pub use valgrind_requests::callgrind::{dump_stats_at, start_instrumentation, zero_stats};
 
@@ -43,7 +43,7 @@ mod callgrind {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), target_arch = "loongarch64"))]
 mod callgrind {
     use std::ffi::CStr;
 

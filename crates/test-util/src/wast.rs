@@ -630,31 +630,6 @@ impl WastTest {
             return true;
         }
 
-        // Known LoongArch64 gaps: the tests below either exercise SIMD lane
-        // insertion bugs that are still being debugged, use Wasmtime-specific
-        // GC debug output, or need i128/wide-arithmetic support.
-        if cfg!(target_arch = "loongarch64")
-            && config.compiler == Compiler::CraneliftNative
-            && (self
-                .path
-                .ends_with("misc_testsuite/simd/canonicalize-nan.wast")
-                || self
-                    .path
-                    .ends_with("misc_testsuite/simd/replace-lane-preserve.wast")
-                || self
-                    .path
-                    .ends_with("misc_testsuite/winch/replace_lane.wast")
-                || self
-                    .path
-                    .ends_with("misc_testsuite/gc/guest-debug-no-program-points.wast")
-                || self.path.ends_with("misc_testsuite/wide-arithmetic.wast")
-                || self
-                    .path
-                    .ends_with("spec_testsuite/proposals/wide-arithmetic/wide-arithmetic.wast"))
-        {
-            return true;
-        }
-
         let unsupported = [
             // Wasmtime doesn't implement `assert_{invalid,malformed}_custom`
             "spec_testsuite/proposals/extended-name-section/custom/name_annot.wast",

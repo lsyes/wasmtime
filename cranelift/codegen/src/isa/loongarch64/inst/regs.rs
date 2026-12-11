@@ -205,7 +205,9 @@ pub const fn pf_reg(enc: usize) -> PReg {
 /// A vector register.
 #[inline]
 pub fn v_reg(enc: usize) -> Reg {
-    let p_reg = PReg::new(enc, RegClass::Vector);
+    // LSX vector registers alias the FPRs, so they live in the same register
+    // class as floating-point values.
+    let p_reg = PReg::new(enc, RegClass::Float);
     let v_reg = VReg::new(p_reg.index(), p_reg.class());
     Reg::from(v_reg)
 }

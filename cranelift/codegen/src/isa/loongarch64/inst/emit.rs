@@ -147,12 +147,23 @@ fn emit_materialize_addr(
     }
 
     // No base register: this must be a label / constant.
-    let label = mem
-        .get_label_with_sink(sink)
-        .expect("AMode without base or label");
     let off = sink.cur_offset();
-    sink.use_label_at_offset(off, label, LabelUse::Pcala32);
     let rd = rd.to_reg();
+    match mem {
+        AMode::Const(constant) => {
+            // Emit the two halves of the PC-relative address materialization
+            // as separate constant references.  This lets `MachBuffers` place
+            // the constant either inline (a label use in the text buffer) or
+            // in a separate constant pool (a relocation against the read-only
+            // data buffer).
+            sink.use_constant(off, *constant, Reloc::LArchPcalaHi20, 0);
+            sink.use_constant(off + 4, *constant, Reloc::LArchPcalaLo12, 0);
+        }
+        AMode::Label(label) => {
+            sink.use_label_at_offset(off, *label, LabelUse::Pcala32);
+        }
+        _ => panic!("AMode without base or label"),
+    }
     sink.put4(enc_ri20(alu_imm20_base(AluOPRRImm20::Pcaddu12i), rd, 0));
     sink.put4(enc_rri12(alu_rri12_base(AluOPRRI::AddiD), rd, rd, 0));
 }

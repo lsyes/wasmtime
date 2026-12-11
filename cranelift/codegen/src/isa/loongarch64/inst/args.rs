@@ -69,18 +69,6 @@ impl AMode {
             &AMode::Const(_) | &AMode::Label(_) => 0,
         }
     }
-
-    pub(crate) fn get_label_with_sink(&self, sink: &mut MachBuffer<Inst>) -> Option<MachLabel> {
-        match self {
-            &AMode::Const(addr) => Some(sink.get_label_for_constant(addr)),
-            &AMode::Label(label) => Some(label),
-            &AMode::RegOffset(..)
-            | &AMode::SPOffset(..)
-            | &AMode::FPOffset(..)
-            | &AMode::IncomingArg(..)
-            | &AMode::SlotOffset(..) => None,
-        }
-    }
 }
 
 impl Display for AMode {

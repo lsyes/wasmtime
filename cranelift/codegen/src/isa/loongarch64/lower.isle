@@ -67,6 +67,19 @@
     (put_in_reg x)
     shamt)))
 
+;; 128-bit addition: the low halves are added and the carry is propagated into
+;; the high halves.
+(rule 5 (lower (iadd $I128 x y))
+  (let ((xlo Reg (value_regs_get (put_in_regs x) 0))
+        (xhi Reg (value_regs_get (put_in_regs x) 1))
+        (ylo Reg (value_regs_get (put_in_regs y) 0))
+        (yhi Reg (value_regs_get (put_in_regs y) 1))
+        (lo Reg (loa_alu_rrr (AluOPRRR.AddD) xlo ylo))
+        (carry Reg (loa_alu_rrr (AluOPRRR.Sltu) lo ylo))
+        (hi_tmp Reg (loa_alu_rrr (AluOPRRR.AddD) xhi yhi))
+        (hi Reg (loa_alu_rrr (AluOPRRR.AddD) hi_tmp carry)))
+    (value_regs lo hi)))
+
 ;;;; Rules for `isub` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule 0 (lower (isub (fits_in_32 (ty_int ty)) x y))
@@ -75,6 +88,19 @@
 (rule 1 (lower (isub $I64 x y))
   (value_reg (loa_alu_rrr (AluOPRRR.SubD) (put_in_reg x) (put_in_reg y))))
 
+;; 128-bit subtraction: the low halves are subtracted and the borrow is
+;; propagated into the high halves.
+(rule 2 (lower (isub $I128 x y))
+  (let ((xlo Reg (value_regs_get (put_in_regs x) 0))
+        (xhi Reg (value_regs_get (put_in_regs x) 1))
+        (ylo Reg (value_regs_get (put_in_regs y) 0))
+        (yhi Reg (value_regs_get (put_in_regs y) 1))
+        (lo Reg (loa_alu_rrr (AluOPRRR.SubD) xlo ylo))
+        (borrow Reg (loa_alu_rrr (AluOPRRR.Sltu) xlo ylo))
+        (hi_tmp Reg (loa_alu_rrr (AluOPRRR.SubD) xhi yhi))
+        (hi Reg (loa_alu_rrr (AluOPRRR.SubD) hi_tmp borrow)))
+    (value_regs lo hi)))
+
 ;;;; Rules for `imul` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule 0 (lower (imul (fits_in_32 (ty_int ty)) x y))
@@ -82,6 +108,65 @@
 
 (rule 1 (lower (imul $I64 x y))
   (value_reg (loa_alu_rrr (AluOPRRR.MulD) (put_in_reg x) (put_in_reg y))))
+
+;; 128-bit multiplication (wrapping to the low 128 bits):
+;;   lo = x_lo * y_lo
+;;   hi = mulh_u(x_lo, y_lo) + x_lo * y_hi + x_hi * y_lo
+(rule 2 (lower (imul $I128 x y))
+  (let ((xlo Reg (value_regs_get (put_in_regs x) 0))
+        (xhi Reg (value_regs_get (put_in_regs x) 1))
+        (ylo Reg (value_regs_get (put_in_regs y) 0))
+        (yhi Reg (value_regs_get (put_in_regs y) 1))
+        (lo Reg (loa_alu_rrr (AluOPRRR.MulD) xlo ylo))
+        (hi0 Reg (loa_alu_rrr (AluOPRRR.MulhDu) xlo ylo))
+        (hi1 Reg (loa_alu_rrr (AluOPRRR.MulD) xlo yhi))
+        (hi2 Reg (loa_alu_rrr (AluOPRRR.MulD) xhi ylo))
+        (hi3 Reg (loa_alu_rrr (AluOPRRR.AddD) hi0 hi1))
+        (hi Reg (loa_alu_rrr (AluOPRRR.AddD) hi3 hi2)))
+    (value_regs lo hi)))
+
+;; Special case 128-bit multiplication where both operands are extended from
+;; 64-bit values: this maps directly onto the multiply-high instructions.
+(rule 6 (lower (imul $I128 (uextend _ x) (uextend _ y)))
+  (let ((x Reg (zext x))
+        (y Reg (zext y))
+        (lo Reg (loa_alu_rrr (AluOPRRR.MulD) x y))
+        (hi Reg (loa_alu_rrr (AluOPRRR.MulhDu) x y)))
+    (value_regs lo hi)))
+
+(rule 6 (lower (imul $I128 (sextend _ x) (sextend _ y)))
+  (let ((x Reg (sext x))
+        (y Reg (sext y))
+        (lo Reg (loa_alu_rrr (AluOPRRR.MulD) x y))
+        (hi Reg (loa_alu_rrr (AluOPRRR.MulhD) x y)))
+    (value_regs lo hi)))
+
+;;;; Rules for `isplit` and `iconcat` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (isplit _ x))
+  (let ((lo Reg (value_regs_get (put_in_regs x) 0))
+        (hi Reg (value_regs_get (put_in_regs x) 1)))
+    (output_pair (value_reg lo) (value_reg hi))))
+
+(rule (lower (iconcat $I128 lo hi))
+  (value_regs (put_in_reg lo) (put_in_reg hi)))
+
+;; A 128-bit multiply whose low half is unused maps directly onto the 64x64
+;; multiply-high instructions.  This is how the wide-arithmetic proposal's
+;; `i64.mul_wide_s`/`i64.mul_wide_u` lower.
+(rule 1 (lower i @ (isplit _ (imul $I128 (uextend _ x) (uextend _ y))))
+  (if-let (first_result lo) i)
+  (if-let true (value_is_unused lo))
+  (output_pair
+    (value_regs_invalid)
+    (value_reg (loa_alu_rrr (AluOPRRR.MulhDu) (put_in_reg x) (put_in_reg y)))))
+
+(rule 1 (lower i @ (isplit _ (imul $I128 (sextend _ x) (sextend _ y))))
+  (if-let (first_result lo) i)
+  (if-let true (value_is_unused lo))
+  (output_pair
+    (value_regs_invalid)
+    (value_reg (loa_alu_rrr (AluOPRRR.MulhD) (put_in_reg x) (put_in_reg y)))))
 
 ;;;; Rules for `umulhi` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
@@ -742,6 +827,17 @@
 
 ;;;; Rules for `uextend`/`sextend`/`ireduce` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; Extensions to 128-bit values produce a register pair (lo, hi).
+(rule -1 (lower (uextend $I128 x @ (value_type (fits_in_64 from))))
+  (let ((lo Reg (zext x))
+        (hi Reg (loa_iconst $I64 0)))
+    (value_regs lo hi)))
+
+(rule -1 (lower (sextend $I128 x @ (value_type (fits_in_64 from))))
+  (let ((lo Reg (sext x))
+        (hi Reg (loa_alu_rrshift (AluOPRRShift.SraiD) lo 63)))
+    (value_regs lo hi)))
+
 (rule (lower (uextend (fits_in_64 to) x @ (value_type from)))
   (value_reg (loa_extend (put_in_reg x) from to false)))
 
@@ -875,6 +971,24 @@
 
 ;;;; Rules for loads ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; A 128-bit load is performed as two 64-bit loads into a register pair. Note
+;; that this rule must take precedence over the generic rule below.
+(rule 1 (lower (load $I128 (little_or_native_endian flags) addr offset))
+  (let ((addr Reg (put_in_reg addr))
+        (lo WritableReg (temp_writable_reg $I64))
+        (hi WritableReg (temp_writable_reg $I64))
+        (_ Unit (emit (MInst.Load
+          lo
+          (LoadOP.LdD)
+          flags
+          (amode_reg_offset addr (offset32_to_i32 offset)))))
+        (_ Unit (emit (MInst.Load
+          hi
+          (LoadOP.LdD)
+          flags
+          (amode_reg_offset_hi addr (offset32_to_i32 offset))))))
+    (value_regs (writable_reg_to_reg lo) (writable_reg_to_reg hi))))
+
 (rule 0 (lower (load ty (little_or_native_endian flags) addr offset))
   (let ((dst WritableReg (temp_writable_reg ty))
         (_ Unit (emit (loa_load
@@ -939,6 +1053,25 @@
     (value_reg (writable_reg_to_reg dst))))
 
 ;;;; Rules for stores ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; A 128-bit store is performed as two 64-bit stores from a register pair.
+(rule 1 (lower (store (little_or_native_endian flags)
+                      src @ (value_type $I128) addr offset))
+  (let ((addr Reg (put_in_reg addr))
+        (lo Reg (value_regs_get (put_in_regs src) 0))
+        (hi Reg (value_regs_get (put_in_regs src) 1)))
+    (side_effect
+      (SideEffectNoResult.Inst2
+        (MInst.Store
+          (amode_reg_offset addr (offset32_to_i32 offset))
+          (StoreOP.StD)
+          flags
+          lo)
+        (MInst.Store
+          (amode_reg_offset_hi addr (offset32_to_i32 offset))
+          (StoreOP.StD)
+          flags
+          hi)))))
 
 (rule (lower (store (little_or_native_endian flags)
                     src @ (value_type ty) addr offset))

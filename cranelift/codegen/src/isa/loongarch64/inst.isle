@@ -958,6 +958,10 @@
 (decl amode_reg_offset (Reg i32) AMode)
 (extern constructor amode_reg_offset amode_reg_offset)
 
+;; Addressing mode for the high 8-byte half of a 128-bit load/store.
+(decl amode_reg_offset_hi (Reg i32) AMode)
+(extern constructor amode_reg_offset_hi amode_reg_offset_hi)
+
 (decl amode_sp_offset (i64) AMode)
 (extern constructor amode_sp_offset amode_sp_offset)
 

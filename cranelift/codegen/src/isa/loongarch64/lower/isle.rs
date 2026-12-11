@@ -182,6 +182,12 @@ impl generated_code::Context for LoongArch64IsleContext<'_, '_, MInst, LoongArch
         AMode::RegOffset(base, i64::from(offset))
     }
 
+    /// Like `amode_reg_offset`, but addressing the second 8-byte half of a
+    /// 128-bit access.
+    fn amode_reg_offset_hi(&mut self, base: Reg, offset: i32) -> AMode {
+        AMode::RegOffset(base, i64::from(offset) + 8)
+    }
+
     fn amode_sp_offset(&mut self, offset: i64) -> AMode {
         AMode::SPOffset(offset)
     }

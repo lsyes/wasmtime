@@ -1307,7 +1307,7 @@ impl MachInst for Inst {
     fn canonical_type_for_rc(rc: RegClass) -> Type {
         match rc {
             regalloc2::RegClass::Int => I64,
-            regalloc2::RegClass::Float => F64,
+            regalloc2::RegClass::Float => I8X16,
             regalloc2::RegClass::Vector => I8X16,
         }
     }
@@ -1398,7 +1398,10 @@ impl MachInst for Inst {
             F32 | F64 => Ok((&[RegClass::Float], core::slice::from_ref(ty))),
             I128 | F128 => Ok((&[RegClass::Int, RegClass::Int], &[I64, I64])),
             I8X16 | I16X8 | I32X4 | I64X2 | F32X4 | F64X2 => {
-                Ok((&[RegClass::Vector], core::slice::from_ref(ty)))
+                // The LSX vector registers alias the floating-point registers
+                // (an FPR is the low 64 bits of the corresponding vector
+                // register), so both use the same register class.
+                Ok((&[RegClass::Float], core::slice::from_ref(ty)))
             }
             _ if ty.is_vector() => Err(CodegenError::Unsupported(
                 "LoongArch64 LSX does not support this vector type".into(),
