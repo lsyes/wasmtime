@@ -1101,6 +1101,19 @@ fn loongarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor
             collector.reg_early_def(t1);
             collector.reg_early_def(dst);
         }
+        Inst::AtomicRmwAm { dst, p, x, .. } => {
+            collector.reg_use(p);
+            collector.reg_use(x);
+            collector.reg_early_def(dst);
+        }
+        Inst::AtomicCasAm {
+            dst, p, expected, new, ..
+        } => {
+            collector.reg_use(p);
+            collector.reg_use(expected);
+            collector.reg_use(new);
+            collector.reg_early_def(dst);
+        }
         Inst::Ebreak => {}
         Inst::Udf { .. } => {}
         Inst::StackLimitJump { .. } => {
@@ -1859,6 +1872,29 @@ impl Inst {
                 wr(*dst),
                 r(*p),
                 r(*x)
+            )
+            .unwrap(),
+            Inst::AtomicRmwAm { op, dst, ty, p, x } => write!(
+                out,
+                "atomic_rmw_am.{ty} {op:?} {},({}),{}",
+                wr(*dst),
+                r(*p),
+                r(*x)
+            )
+            .unwrap(),
+            Inst::AtomicCasAm {
+                dst,
+                ty,
+                p,
+                expected,
+                new,
+            } => write!(
+                out,
+                "atomic_cas_am.{ty} {},({}),{},{}",
+                wr(*dst),
+                r(*p),
+                r(*expected),
+                r(*new)
             )
             .unwrap(),
             Inst::AtomicCas {

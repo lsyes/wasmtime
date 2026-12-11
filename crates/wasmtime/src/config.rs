@@ -5066,6 +5066,31 @@ fn detect_host_feature(feature: &str) -> Option<bool> {
         };
     }
 
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // Query the optional LA64 v1.1 atomic extensions from CPUCFG word 2.
+        let features = {
+            let value: u32;
+            // SAFETY: `cpucfg` is a user-mode configuration instruction and
+            // word 2 is a valid configuration word.
+            unsafe {
+                core::arch::asm!(
+                    "cpucfg {value}, {index}",
+                    value = out(reg) value,
+                    index = in(reg) 2u32,
+                    options(nostack)
+                );
+            }
+            value
+        };
+        return match feature {
+            "lam_bh" => Some(features & (1 << 27) != 0),
+            "lamcas" => Some(features & (1 << 28) != 0),
+            "scq" => Some(features & (1 << 30) != 0),
+            _ => None,
+        };
+    }
+
     #[cfg(target_arch = "riscv64")]
     {
         return match feature {

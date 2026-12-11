@@ -114,6 +114,19 @@ pub(crate) fn enc_ll_sc(base: u32, rd: Reg, rj: Reg, byte_off: i32) -> u32 {
     base | reg_enc(rd) | (reg_enc(rj) << 5) | (imm << 10)
 }
 
+// LA64 v1.1 atomic memory operations.  `am<op> rd, rk, rj` stores `rk` (or
+// computes `Mem[rj] op rk`) and returns the old value in `rd`; `amcas rd, rk,
+// rj` compares `Mem[rj]` with `rk`, stores `rd` on success, and always returns
+// the old value in `rd`.
+pub(crate) const OP_AMSWAP_B: u32 = 0x385c_0000;
+pub(crate) const OP_AMSWAP_H: u32 = 0x385c_8000;
+pub(crate) const OP_AMADD_B: u32 = 0x385d_0000;
+pub(crate) const OP_AMADD_H: u32 = 0x385d_8000;
+pub(crate) const OP_AMCAS_B: u32 = 0x3858_0000;
+pub(crate) const OP_AMCAS_H: u32 = 0x3858_8000;
+pub(crate) const OP_AMCAS_W: u32 = 0x3859_0000;
+pub(crate) const OP_AMCAS_D: u32 = 0x3859_8000;
+
 pub(crate) const OP_LL_W: u32 = 0x2000_0000;
 pub(crate) const OP_SC_W: u32 = 0x2100_0000;
 pub(crate) const OP_LL_D: u32 = 0x2200_0000;

@@ -10,6 +10,9 @@ use target_lexicon::Triple;
 #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
 mod riscv;
 
+#[cfg(all(target_arch = "loongarch64", target_os = "linux"))]
+mod loongarch;
+
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod macos;
 
@@ -186,6 +189,11 @@ pub fn infer_native_flags(isa_builder: &mut dyn Configurable) -> Result<(), &'st
 
     // `is_riscv_feature_detected` is nightly only for now, use
     // getauxval from the libc crate directly as a temporary measure.
+    #[cfg(all(target_arch = "loongarch64", target_os = "linux"))]
+    {
+        loongarch::detect(isa_builder)?;
+    }
+
     #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
     {
         // Try both hwcap and cpuinfo

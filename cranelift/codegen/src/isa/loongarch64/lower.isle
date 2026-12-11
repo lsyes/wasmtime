@@ -1736,3 +1736,35 @@
 (rule (lower (atomic_cas (valid_atomic_transaction ty) (little_or_native_endian flags) p e x))
   (gen_atomic_cas ty p e x))
 
+;;; Optional LA64 v1.1 lowering paths.  `has_lam_bh` and `has_lamcas` are only
+;;; enabled by native CPU detection or an explicit AOT setting; the baseline
+;;; `ll`/`sc` paths above are used otherwise.
+
+(decl gen_atomic_rmw_am (AtomicRmwOp Type Reg Reg) Reg)
+(rule (gen_atomic_rmw_am op ty p x)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.AtomicRmwAm op dst ty p x))))
+    dst))
+
+(decl gen_atomic_cas_am (Type Reg Reg Reg) Reg)
+(rule (gen_atomic_cas_am ty p e x)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.AtomicCasAm dst ty p e x))))
+    dst))
+
+(rule 1 (lower (atomic_rmw (valid_atomic_transaction (fits_in_16 ty)) (little_or_native_endian flags) (AtomicRmwOp.Xchg) p x))
+  (if-let true (has_lam_bh))
+  (gen_atomic_rmw_am (AtomicRmwOp.Xchg) ty p x))
+
+(rule 1 (lower (atomic_rmw (valid_atomic_transaction (fits_in_16 ty)) (little_or_native_endian flags) (AtomicRmwOp.Add) p x))
+  (if-let true (has_lam_bh))
+  (gen_atomic_rmw_am (AtomicRmwOp.Add) ty p x))
+
+(rule 1 (lower (atomic_rmw (valid_atomic_transaction (fits_in_16 ty)) (little_or_native_endian flags) (AtomicRmwOp.Sub) p x))
+  (if-let true (has_lam_bh))
+  (gen_atomic_rmw_am (AtomicRmwOp.Sub) ty p x))
+
+(rule 1 (lower (atomic_cas (valid_atomic_transaction ty) (little_or_native_endian flags) p e x))
+  (if-let true (has_lamcas))
+  (gen_atomic_cas_am ty p e x))
+

@@ -876,6 +876,56 @@ impl Inst {
             } => {
                 emit_atomic_cas(sink, state, *dst, *t0, *t1, *ty, *p, *expected, *new);
             }
+            Inst::AtomicRmwAm { op, dst, ty, p, x } => {
+                let base = match (*ty, *op) {
+                    (I8, AtomicRmwOp::Xchg) => OP_AMSWAP_B,
+                    (I16, AtomicRmwOp::Xchg) => OP_AMSWAP_H,
+                    (I8, AtomicRmwOp::Add | AtomicRmwOp::Sub) => OP_AMADD_B,
+                    (I16, AtomicRmwOp::Add | AtomicRmwOp::Sub) => OP_AMADD_H,
+                    _ => unreachable!("AtomicRmwAm with {ty:?} {op:?}"),
+                };
+                sink.put4(enc_dbar(0));
+                let value = if *op == AtomicRmwOp::Sub {
+                    sink.put4(enc_rrr(
+                        alu_rrr_base(AluOPRRR::SubW),
+                        spilltmp_reg(),
+                        zero_reg(),
+                        *x,
+                    ));
+                    spilltmp_reg()
+                } else {
+                    *x
+                };
+                sink.put4(enc_rrr(base, dst.to_reg(), *p, value));
+                sink.put4(enc_dbar(0));
+                emit_atomic_zext(sink, *dst, dst.to_reg(), *ty);
+            }
+            Inst::AtomicCasAm {
+                dst,
+                ty,
+                p,
+                expected,
+                new,
+            } => {
+                let base = match *ty {
+                    I8 => OP_AMCAS_B,
+                    I16 => OP_AMCAS_H,
+                    I32 => OP_AMCAS_W,
+                    I64 => OP_AMCAS_D,
+                    _ => unreachable!("AtomicCasAm with {ty:?}"),
+                };
+                // `amcas rd, rk, rj`: rd is the expected value on entry and
+                // the old value on exit, rk is the replacement, rj the address.
+                sink.put4(enc_dbar(0));
+                sink.put4(enc_rrr(
+                    alu_rrr_base(AluOPRRR::Or),
+                    dst.to_reg(),
+                    *expected,
+                    zero_reg(),
+                ));
+                sink.put4(enc_rrr(base, dst.to_reg(), *p, *new));
+                sink.put4(enc_dbar(0));
+            }
             Inst::Ebreak => {
                 sink.put4(enc_break(0));
             }

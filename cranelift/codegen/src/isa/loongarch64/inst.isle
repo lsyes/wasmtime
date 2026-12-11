@@ -261,6 +261,23 @@
       (p Reg)
       (x Reg))
 
+    ;; An atomic read-modify-write using the LA64 v1.1 byte/halfword `am*`
+    ;; instructions (xchg/add/sub only).
+    (AtomicRmwAm
+      (op AtomicRmwOp)
+      (dst WritableReg)
+      (ty Type)
+      (p Reg)
+      (x Reg))
+
+    ;; An atomic compare-and-swap using the LA64 v1.1 `amcas` instruction.
+    (AtomicCasAm
+      (dst WritableReg)
+      (ty Type)
+      (p Reg)
+      (expected Reg)
+      (new Reg))
+
     ;; An atomic compare-and-swap, implemented with an `ll`/`sc` loop.
     (AtomicCas
       (dst WritableReg)
@@ -1355,3 +1372,9 @@
 ;; Checks that `ty` is a type an atomic transaction can operate on.
 (decl valid_atomic_transaction (Type) Type)
 (extern extractor valid_atomic_transaction valid_atomic_transaction)
+
+;; ISA feature predicates used to select the optional LA64 v1.1 atomics.
+(decl pure has_lam_bh () bool)
+(extern constructor has_lam_bh has_lam_bh)
+(decl pure has_lamcas () bool)
+(extern constructor has_lamcas has_lamcas)

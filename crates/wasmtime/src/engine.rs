@@ -611,6 +611,11 @@ information about this check\
             // regardless of the host.
             "use_csdb" => return Ok(()),
 
+            // loongarch64 features to detect
+            "has_lam_bh" => "lam_bh",
+            "has_lamcas" => "lamcas",
+            "has_scq" => "scq",
+
             // s390x features to detect
             "has_vxrs_ext2" => "vxrs_ext2",
             "has_vxrs_ext3" => "vxrs_ext3",

@@ -52,6 +52,14 @@ impl<'a, 'b> LoongArch64IsleContext<'a, 'b, MInst, LoongArch64Backend> {
 impl generated_code::Context for LoongArch64IsleContext<'_, '_, MInst, LoongArch64Backend> {
     isle_lower_prelude_methods!();
 
+    fn has_lam_bh(&mut self) -> bool {
+        self.backend.isa_flags.has_lam_bh()
+    }
+
+    fn has_lamcas(&mut self) -> bool {
+        self.backend.isa_flags.has_lamcas()
+    }
+
     fn valid_atomic_transaction(&mut self, ty: Type) -> Option<Type> {
         if ty.is_int() && ty.bits() <= 64 {
             Some(ty)

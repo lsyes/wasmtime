@@ -1,0 +1,51 @@
+test compile
+set unwind_info=false
+target loongarch64 has_lam_bh has_lamcas
+
+;; These tests only verify that the optional LA64 v1.1 instructions are
+;; selected when the corresponding ISA settings are enabled.  The semantics of
+;; the instructions are covered by the shared atomic runtests.
+
+function %rmw_xchg_i8(i64, i8) -> i8 {
+block0(v0: i64, v1: i8):
+  v2 = atomic_rmw.i8 xchg v0, v1
+  return v2
+}
+; check: atomic_rmw_am.i8 Xchg
+
+function %rmw_add_i16(i64, i16) -> i16 {
+block0(v0: i64, v1: i16):
+  v2 = atomic_rmw.i16 add v0, v1
+  return v2
+}
+; check: atomic_rmw_am.i16 Add
+
+function %rmw_sub_i8(i64, i8) -> i8 {
+block0(v0: i64, v1: i8):
+  v2 = atomic_rmw.i8 sub v0, v1
+  return v2
+}
+; check: atomic_rmw_am.i8 Sub
+
+;; Operations without a byte/halfword `am*` instruction must keep using the
+;; baseline LL/SC sequence even when `has_lam_bh` is enabled.
+function %rmw_and_i8(i64, i8) -> i8 {
+block0(v0: i64, v1: i8):
+  v2 = atomic_rmw.i8 and v0, v1
+  return v2
+}
+; check: atomic_rmw.i8 And
+
+function %cas_i8(i64, i8, i8) -> i8 {
+block0(v0: i64, v1: i8, v2: i8):
+  v3 = atomic_cas.i8 v0, v1, v2
+  return v3
+}
+; check: atomic_cas_am.i8
+
+function %cas_i64(i64, i64, i64) -> i64 {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = atomic_cas.i64 v0, v1, v2
+  return v3
+}
+; check: atomic_cas_am.i64
