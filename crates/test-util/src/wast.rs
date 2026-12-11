@@ -521,12 +521,6 @@ impl Compiler {
                     return true;
                 }
 
-                // The LoongArch64 backend does not implement the atomic
-                // instructions needed for the threads proposal yet.
-                if cfg!(target_arch = "loongarch64") && config.threads() {
-                    return true;
-                }
-
                 false
             }
 
