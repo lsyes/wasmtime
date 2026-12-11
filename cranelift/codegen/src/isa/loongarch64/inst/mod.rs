@@ -7,7 +7,9 @@
 
 use crate::binemit::{Addend, CodeOffset, Reloc};
 pub use crate::ir::condcodes::IntCC;
-pub use crate::ir::types::{self, F128, F32, F64, I128, I16, I32, I64, I8, I8X16, I16X8, I32X4, I64X2, F32X4, F64X2};
+pub use crate::ir::types::{
+    F32, F32X4, F64, F64X2, F128, I8, I8X16, I16, I16X8, I32, I32X4, I64, I64X2, I128,
+};
 pub use crate::ir::{ExternalName, MemFlagsData, Type};
 use crate::isa::FunctionAlignment;
 use crate::machinst::*;

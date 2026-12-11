@@ -1,16 +1,16 @@
 # LoongArch64 LSX (SIMD) backend status
 
-Branch: `simd-lsx`, isolated worktree `/home/lsyes/wasmtime-simd`.
-Base commit: `cb29227b67` ("wip: import local LoongArch64 backend fixes ...").
+Branch: `simd-lsx`, rebased onto and merged into `loongarch-backend-dev`
+(`38303aa2d6`).  An isolated worktree is available at
+`/home/lsyes/wasmtime-simd`.
 
-**NOTE: this branch must be rebased onto current master before merging.**  It is
-missing (at least) these scalar-backend commits from master:
+The rebase onto the scalar-backend commits is complete.  Those commits are
+now ancestors of this branch:
 
 - `1d0ee1fcdf` — `LabelUse::generate_veneer` must return the *absolute* buffer
   offset (`veneer_offset`) rather than 0, otherwise a veneer's `B26` fixup
-  patches offset 0 and corrupts the prologue of large functions.
-  (A copy of that one-line fix has been mirrored into this branch so it can be
-  tested standalone; the rebase will make it identical/trivial.)
+  patches offset 0 and corrupts the prologue of large functions.  The rebased
+  branch uses the original commit's fix.
 - `5faad6afdd` — `alsl` folding.
 - `64907391cf` — scalar fixes.
 - the `test-util`/`wast.rs` LoongArch64 gating changes.
@@ -79,15 +79,25 @@ missing (at least) these scalar-backend commits from master:
 
 ## Known gaps / next steps
 
-1. Rebase onto master (see top of file).
-2. `vldx`/`vstx` and the single-instruction `vldrepl`/`vstelm` lane forms have
+1. `vldx`/`vstx` and the single-instruction `vldrepl`/`vstelm` lane forms have
    `MInst` variants and emission but are not used by any rule yet
    (`vldrepl.d` *is* used by the widening loads).
-3. `Inst::worst_case_size()` could be tightened now that the instruction
+2. `Inst::worst_case_size()` could be tightened now that the instruction
    expansions are known (largest is well under the current 384-byte bound).
-4. Vector `fma` is emitted as `vfmadd`, which is fused; wasm relaxed SIMD only
+3. Vector `fma` is emitted as `vfmadd`, which is fused; wasm relaxed SIMD only
    requires either fused or unfused behaviour, so this is fine, but note that
    `relaxed_simd_deterministic` is not specially handled.
+4. Three Wasmtime-specific SIMD tests are currently marked as expected
+   failures on LoongArch64 in `crates/test-util/src/wast.rs`:
+   `simd/canonicalize-nan.wast`, `simd/replace-lane-preserve.wast` and
+   `winch/replace_lane.wast`.  They all exercise scalar-to-vector lane
+   insertion (`f32x4.replace_lane`/`f64x2.replace_lane` or the equivalent
+   canonicalization sequence) and need further investigation.  The spec
+   SIMD/relaxed-SIMD suite itself is fully passing.
+5. `gc/guest-debug-no-program-points.wast` and the two wide-arithmetic tests
+   are also gated as expected failures on LoongArch64: the former depends on
+   Wasmtime-specific GC debug information and the latter need unsupported
+   i128 operations (`isplit`/`iconcat`).
 
 ## Deviations from the native ABI
 

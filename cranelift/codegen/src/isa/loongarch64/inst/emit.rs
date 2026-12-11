@@ -1008,7 +1008,15 @@ impl Inst {
                 signed,
             } => emit_cvt_int_to_float(sink, state, rd.to_reg(), *rs, *from, *to, *signed),
             Inst::EmitIsland { needed_space } => {
-                sink.emit_island(*needed_space, &mut state.ctrl_plane);
+                // Emit a jump around the island so that constants and traps
+                // placed here are never executed as instructions.  This
+                // mirrors the AArch64 and RISC-V backends.
+                if sink.island_needed(*needed_space) {
+                    let jump_around = sink.get_label();
+                    Inst::Jal { label: jump_around }.emit(sink, emit_info, state);
+                    sink.emit_island(*needed_space + 4, &mut state.ctrl_plane);
+                    sink.bind_label(jump_around, &mut state.ctrl_plane);
+                }
             }
             Inst::VecAluRRR {
                 op,

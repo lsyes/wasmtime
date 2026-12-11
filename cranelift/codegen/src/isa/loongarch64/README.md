@@ -11,6 +11,10 @@ the AArch64 and RISC-V backends.
   loads/stores of all widths, branches, `br_table`, direct/indirect calls,
   tail calls, and the GC/reference-types/exceptions/tail-call instruction
   subset that lowers to scalar operations.
+* WebAssembly SIMD and relaxed SIMD using the LoongArch LSX extension: v128
+  constants and memory operations, all integer/float lane arithmetic,
+  comparisons, conversions, shuffles, and lane access.  SIMD is enabled by
+  default.
 * LP64D calling convention: integer arguments in `$a0`-`$a7`, FP arguments in
   `$fa0`-`$fa7`, returns in `$a0`/`$a1` and `$fa0`/`$fa1`, additional returns
   via the implicit sret area when enabled.
@@ -23,8 +27,6 @@ the AArch64 and RISC-V backends.
 
 These produce a `CodegenError::Unsupported` rather than a panic:
 
-* LSX/SIMD (`v128`) and relaxed SIMD.  The wasmtime `Config` disables the SIMD
-  feature by default on LoongArch64 for this reason.
 * Threads/atomics (`atomic_*` CLIF instructions).
 * `i128` arithmetic (`isplit`/`iconcat`/`iadd_carry`, ...).
 * F16, F128, and complex types.
@@ -39,6 +41,9 @@ These produce a `CodegenError::Unsupported` rather than a panic:
   see upstream FIXME #3277).  A function with more than ~+/-128 MiB between a
   `bl` and its target would fail an assertion rather than being relaxed.
 * `Inst::worst_case_size()` is a generous bound used only to schedule islands.
+* The LP64D ABI passes 128-bit vectors in GPR pairs, but Cranelift's LoongArch64
+  backend uses one vector register for each v128 value.  This is self-contained
+  inside generated code (Wasmtime uses the array-call ABI at host boundaries).
 * Floating-point `min`/`max`: the base ISA's `fmin`/`fmax` return the non-NaN
   operand when one input is NaN, and `fmina`/`fmaxa` compare absolute values.
   The backend therefore expands `fmin`/`fmax` to explicit NaN checks plus
@@ -58,6 +63,6 @@ $ ./target/debug/clif-util test cranelift/filetests/filetests/isa/loongarch64
 $ ./target/debug/clif-util test cranelift/filetests/filetests/runtests/call.clif
 ```
 
-The scalar WebAssembly spec suite passes 190 of 192 root `.wast` files on this
-host; the two failures are GC data-segment tests that also use `v128` and are
-therefore gated on SIMD.
+The WebAssembly spec suite passes all 258 root `.wast` files on this host,
+including SIMD and relaxed SIMD tests.  See `SIMD_STATUS.md` in the repository
+root for the full list and additional details.

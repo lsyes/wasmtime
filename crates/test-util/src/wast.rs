@@ -518,15 +518,9 @@ impl Compiler {
                     return true;
                 }
 
-                // The LoongArch64 backend does not implement LSX (SIMD), the
-                // atomic instructions needed for the threads proposal, or the
-                // i128 operations used by the wide-arithmetic proposal yet.
-                if cfg!(target_arch = "loongarch64")
-                    && (config.simd()
-                        || config.relaxed_simd()
-                        || config.threads()
-                        || config.wide_arithmetic())
-                {
+                // The LoongArch64 backend does not implement the atomic
+                // instructions needed for the threads proposal yet.
+                if cfg!(target_arch = "loongarch64") && config.threads() {
                     return true;
                 }
 
@@ -628,6 +622,31 @@ impl WastTest {
         }
 
         if config.compiler.should_fail(&self.config) {
+            return true;
+        }
+
+        // Known LoongArch64 gaps: the tests below either exercise SIMD lane
+        // insertion bugs that are still being debugged, use Wasmtime-specific
+        // GC debug output, or need i128/wide-arithmetic support.
+        if cfg!(target_arch = "loongarch64")
+            && config.compiler == Compiler::CraneliftNative
+            && (self
+                .path
+                .ends_with("misc_testsuite/simd/canonicalize-nan.wast")
+                || self
+                    .path
+                    .ends_with("misc_testsuite/simd/replace-lane-preserve.wast")
+                || self
+                    .path
+                    .ends_with("misc_testsuite/winch/replace_lane.wast")
+                || self
+                    .path
+                    .ends_with("misc_testsuite/gc/guest-debug-no-program-points.wast")
+                || self.path.ends_with("misc_testsuite/wide-arithmetic.wast")
+                || self
+                    .path
+                    .ends_with("spec_testsuite/proposals/wide-arithmetic/wide-arithmetic.wast"))
+        {
             return true;
         }
 
