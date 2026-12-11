@@ -57,6 +57,13 @@
                       (frame_size u32)
                       (guard_size u32))
 
+      ;; A stack-limit check that, if `rsp` is below `limit`, jumps to the
+      ;; `colocated` function `handler`; otherwise falls through. See
+      ;; `ABIMachineSpec::gen_stack_lower_bound_jump`. This is only ever
+      ;; generated in the prologue, after register allocation.
+      (StackLimitJump (limit Reg)
+                      (handler BoxExternalName))
+
        ;; =========================================
        ;; Floating-point operations.
 
@@ -1329,8 +1336,14 @@
 (decl pure use_avx_vnni () bool)
 (extern constructor use_avx_vnni use_avx_vnni)
 
+(decl pure use_avx_vnni_int8 () bool)
+(extern constructor use_avx_vnni_int8 use_avx_vnni_int8)
+
 (decl pure use_avx512vnni () bool)
 (extern constructor use_avx512vnni use_avx512vnni)
+
+(decl pure use_gfni () bool)
+(extern constructor use_gfni use_gfni)
 
 (decl pure has_sse3 () bool)
 (extern constructor has_sse3 has_sse3)
@@ -1977,12 +1990,23 @@
 (rule (x64_add_with_flags_paired ty src1 src2)
       (asm_produce_flags (x64_add_raw ty src1 src2)))
 
-;; Helper for creating raw `adc` instructions; Cranelift only uses the 64-bit
-;; variant of this instruction. As with `add`, we match 8-bit immediates first;
-;; this allows a smaller instruction encoding.
+;; Helper for emitting raw `adc` instructions.
 (decl x64_adc_raw (Type Gpr GprMemImm) AssemblerOutputs)
+
+;; Match 8-bit immediates first; allows a smaller instruction encoding.
+(rule 2 (x64_adc_raw $I32 src1 (is_simm8 src2))   (x64_adcl_mi_sxb_raw src1 src2))
 (rule 2 (x64_adc_raw $I64 src1 (is_simm8 src2))   (x64_adcq_mi_sxb_raw src1 src2))
+
+;; Match the remaining immediates.
+(rule 1 (x64_adc_raw $I8  src1 (is_imm8 src2))    (x64_adcb_mi_raw src1 src2))
+(rule 1 (x64_adc_raw $I16 src1 (is_imm16 src2))   (x64_adcw_mi_raw src1 src2))
+(rule 1 (x64_adc_raw $I32 src1 (is_imm32 src2))   (x64_adcl_mi_raw src1 src2))
 (rule 1 (x64_adc_raw $I64 src1 (is_simm32 src2))  (x64_adcq_mi_sxl_raw src1 src2))
+
+;; Match the operand size to the instruction width.
+(rule 0 (x64_adc_raw ty @ $I8  src1 (is_gpr_mem src2)) (x64_adcb_rm_raw src1 (gpr_mem_8_for_ty  ty src2)))
+(rule 0 (x64_adc_raw ty @ $I16 src1 (is_gpr_mem src2)) (x64_adcw_rm_raw src1 (gpr_mem_16_for_ty ty src2)))
+(rule 0 (x64_adc_raw ty @ $I32 src1 (is_gpr_mem src2)) (x64_adcl_rm_raw src1 (gpr_mem_32_for_ty ty src2)))
 (rule 0 (x64_adc_raw ty @ $I64 src1 (is_gpr_mem src2)) (x64_adcq_rm_raw src1 (gpr_mem_64_for_ty ty src2)))
 
 ;; Normal use of the `adc` instruction consumes a previously-produced flag.
@@ -2214,6 +2238,12 @@
 (rule (x64_or_with_flags_paired_side_effect ty src1 src2)
       (asm_produce_flags_side_effect (x64_or_raw ty src1 src2)))
 
+;; When using `or` for its flags (SF, ZF, PF) and its result, we track that
+;; the flags are changed.
+(decl x64_or_with_flags_paired (Type Gpr GprMemImm) ProducesFlags)
+(rule (x64_or_with_flags_paired ty src1 src2)
+      (asm_produce_flags (x64_or_raw ty src1 src2)))
+
 ;; Helper for emitting `xor` instructions.
 (decl x64_xor (Type Gpr GprMemImm) Gpr)
 
@@ -2237,6 +2267,22 @@
 (rule 0 (x64_xor ty @ $I16 src1 (is_gpr_mem src2)) (x64_xorw_rm src1 (gpr_mem_16_for_ty ty src2)))
 (rule 0 (x64_xor ty @ $I32 src1 (is_gpr_mem src2)) (x64_xorl_rm src1 (gpr_mem_32_for_ty ty src2)))
 (rule 0 (x64_xor ty @ $I64 src1 (is_gpr_mem src2)) (x64_xorq_rm src1 (gpr_mem_64_for_ty ty src2)))
+
+;; When using a 32- or 64-bit `xor` for its flags (SF, ZF, PF) and its result,
+;; we track that the flags are changed. The encodings match those of `x64_xor`.
+(decl x64_xor_with_flags_paired (Type Gpr GprMemImm) ProducesFlags)
+(rule 2 (x64_xor_with_flags_paired $I32 src1 (is_simm8 src2))
+      (asm_produce_flags (x64_xorl_mi_sxb_raw src1 src2)))
+(rule 2 (x64_xor_with_flags_paired $I64 src1 (is_simm8 src2))
+      (asm_produce_flags (x64_xorq_mi_sxb_raw src1 src2)))
+(rule 1 (x64_xor_with_flags_paired $I32 src1 (is_imm32 src2))
+      (asm_produce_flags (x64_xorl_mi_raw src1 src2)))
+(rule 1 (x64_xor_with_flags_paired $I64 src1 (is_simm32 src2))
+      (asm_produce_flags (x64_xorq_mi_sxl_raw src1 src2)))
+(rule 0 (x64_xor_with_flags_paired ty @ $I32 src1 (is_gpr_mem src2))
+      (asm_produce_flags (x64_xorl_rm_raw src1 (gpr_mem_32_for_ty ty src2))))
+(rule 0 (x64_xor_with_flags_paired ty @ $I64 src1 (is_gpr_mem src2))
+      (asm_produce_flags (x64_xorq_rm_raw src1 (gpr_mem_64_for_ty ty src2))))
 
 ;; Helper for `andn` instructions
 ;;
@@ -2833,6 +2879,12 @@
 (decl x64_movss_regmove (Xmm Xmm) Xmm)
 (rule (x64_movss_regmove src1 src2) (x64_movss_a_r_or_avx src1 src2))
 
+;; Helpers for loading 64 bits into the low or high half of a vector.
+(decl x64_movlps_load (Xmm SyntheticAmode) Xmm)
+(rule (x64_movlps_load src addr) (x64_movlps_a_or_avx src addr))
+(decl x64_movhps_load (Xmm SyntheticAmode) Xmm)
+(rule (x64_movhps_load src addr) (x64_movhps_a_or_avx src addr))
+
 ;; Helper for creating `movlhps` instructions.
 (decl x64_movlhps (Xmm Xmm) Xmm)
 (rule (x64_movlhps src1 src2) (x64_movlhps_rm_or_avx src1 src2))
@@ -2881,9 +2933,26 @@
 (decl x64_packusdw (Xmm XmmMem128) Xmm)
 (rule (x64_packusdw src1 src2) (x64_packusdw_a_or_avx src1 src2))
 
+;; Helper for creating `vpblendd` instructions.
+(decl x64_vpblendd (Xmm XmmMem128 u8) Xmm)
+(rule (x64_vpblendd src1 src2 imm) (x64_vpblendd_rvmi src1 src2 imm))
+
 ;; Helper for creating `palignr` instructions.
 (decl x64_palignr (Xmm XmmMem128 u8) Xmm)
 (rule (x64_palignr src1 src2 imm) (x64_palignr_a_or_avx src1 src2 imm))
+
+;; Helper for creating `gf2p8affineqb` instructions.
+(decl x64_gf2p8affineqb (Xmm XmmMem128 u8) Xmm)
+(rule 1 (x64_gf2p8affineqb src1 src2 imm)
+        (if-let true (has_avx))
+        (x64_vgf2p8affineqb_b src1 src2 imm))
+(rule (x64_gf2p8affineqb src1 src2 imm) (x64_gf2p8affineqb_a src1 src2 imm))
+
+;; Helpers for creating `pslldq` and `psrldq` instructions.
+(decl x64_pslldq (Xmm u8) Xmm)
+(rule (x64_pslldq src imm) (x64_pslldq_a_or_avx src imm))
+(decl x64_psrldq (Xmm u8) Xmm)
+(rule (x64_psrldq src imm) (x64_psrldq_a_or_avx src imm))
 
 ;; Helpers for creating `cmpp*` instructions.
 (decl x64_cmpp (Type Xmm XmmMem128 FcmpImm) Xmm)
@@ -2973,6 +3042,14 @@
 ;; `sgn`) grouped 16->4. `acc` is the read-write accumulator.
 (decl x64_vpdpbusd (Xmm Xmm XmmMem128) Xmm)
 (rule (x64_vpdpbusd acc uns sgn) (x64_vpdpbusd_a acc uns sgn))
+
+;; AVX-VNNI-INT8 `vpdpbssd acc, a, b`
+(decl x64_vpdpbssd (Xmm Xmm XmmMem128) Xmm)
+(rule (x64_vpdpbssd acc a b) (x64_vpdpbssd_a acc a b))
+
+;; AVX-VNNI `vpdpwssd acc, a, b`
+(decl x64_vpdpwssd (Xmm Xmm XmmMem128) Xmm)
+(rule (x64_vpdpwssd acc a b) (x64_vpdpwssd_a acc a b))
 
 ;; EVEX AVX512-VNNI form of the same op, for hosts with AVX512VNNI+AVX512VL but
 ;; not the VEX AVX-VNNI (e.g. Ice Lake, Cascade Lake).
@@ -3092,6 +3169,12 @@
 
 (decl x64_pextrd (Xmm u8) Gpr)
 (rule (x64_pextrd src lane) (x64_pextrd_a_or_avx src lane))
+
+(decl x64_extractps_store (SyntheticAmode Xmm u8) SideEffectNoResult)
+(rule (x64_extractps_store addr src lane) (x64_extractps_a_mem_or_avx addr src lane))
+
+(decl x64_movhps_store (SyntheticAmode Xmm) SideEffectNoResult)
+(rule (x64_movhps_store addr src) (x64_movhps_c_mem_or_avx addr src))
 
 (decl x64_pextrd_store (SyntheticAmode Xmm u8) SideEffectNoResult)
 (rule (x64_pextrd_store addr src lane) (x64_pextrd_a_mem_or_avx addr src lane))
@@ -3891,6 +3974,27 @@
 (rule 2 (is_nonzero (uextend _ (vany_true _ vec))) (is_vany_true vec))
 (rule 2 (is_nonzero (band _ a @ (value_type (ty_int (fits_in_64 ty))) b))
       (is_nonzero_band ty a b))
+
+;; `add`, `sub`, `or` and `xor` set ZF according to their result, so testing
+;; the result of a 32- or 64-bit `iadd`, `isub`, `bor` or `bxor` for nonzero
+;; can use the flags of the operation itself instead of a separate `test`. The
+;; operation's result is given as an opportunistic def, so a value that is also
+;; used elsewhere is usually still computed only once; when it is not, the
+;; operation is emitted a second time in place of the `test`. Only the
+;; zero/nonzero conditions are produced: OF and CF after an `add` or `sub`
+;; differ from those of a `test` of the result.
+(rule 2 (is_nonzero val @ (iadd (ty_int (ty_32_or_64 ty)) x y))
+      (is_nonzero_with_flags (x64_add_with_flags_paired ty x y) val))
+(rule 2 (is_nonzero val @ (isub (ty_int (ty_32_or_64 ty)) x y))
+      (is_nonzero_with_flags (x64_sub_with_flags_paired ty x y) val))
+(rule 2 (is_nonzero val @ (bor (ty_int (ty_32_or_64 ty)) x y))
+      (is_nonzero_with_flags (x64_or_with_flags_paired ty x y) val))
+(rule 2 (is_nonzero val @ (bxor (ty_int (ty_32_or_64 ty)) x y))
+      (is_nonzero_with_flags (x64_xor_with_flags_paired ty x y) val))
+
+(decl is_nonzero_with_flags (ProducesFlags Value) CondResult)
+(rule (is_nonzero_with_flags producer val)
+      (CondResult.CC (produces_flags_opportunistic_def producer val) (CC.NZ)))
 
 ;; Using the flags output of `uadd_overflow`, `usub_overflow`, `sadd_overflow`
 ;; or `ssub_overflow` can produce a `CC` and give an opportunistic def of the

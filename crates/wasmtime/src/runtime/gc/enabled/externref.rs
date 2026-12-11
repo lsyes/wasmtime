@@ -322,6 +322,8 @@ impl ExternRef {
     where
         T: 'static + Any + Send + Sync,
     {
+        // The trace does not represent the host's allocation of GC objects.
+        store.rr.reject("host allocation of GC objects")?;
         // Allocate the box once, regardless how many gc-and-retry attempts we
         // make.
         let value: Box<dyn Any + Send + Sync> = Box::new(value);
@@ -420,8 +422,8 @@ impl ExternRef {
     ) -> Rooted<Self> {
         if !gc_ref.is_i31() {
             assert!(
-                gc_ref.is_extern_ref(&*store.unwrap_gc_store().gc_heap)
-                    || gc_ref.is_any_ref(&*store.unwrap_gc_store().gc_heap),
+                gc_ref.is_extern_ref(&**store.unwrap_gc_store().gc_heap.get())
+                    || gc_ref.is_any_ref(&**store.unwrap_gc_store().gc_heap.get()),
                 "GC reference {gc_ref:#p} should be an externref or anyref"
             );
         }
@@ -470,7 +472,7 @@ impl ExternRef {
             return Ok(None);
         }
         let gc_store = store.require_gc_store()?;
-        if let Some(externref) = gc_ref.as_externref(&*gc_store.gc_heap) {
+        if let Some(externref) = gc_ref.as_externref(&**gc_store.gc_heap.get()) {
             Ok(Some(gc_store.externref_host_data(externref)?))
         } else {
             Ok(None)
@@ -524,7 +526,7 @@ impl ExternRef {
             return Ok(None);
         }
         let gc_store = store.require_gc_store_mut()?;
-        if let Some(externref) = gc_ref.as_externref(&*gc_store.gc_heap) {
+        if let Some(externref) = gc_ref.as_externref(&**gc_store.gc_heap.get()) {
             Ok(Some(gc_store.externref_host_data_mut(externref)?))
         } else {
             Ok(None)
@@ -616,7 +618,7 @@ unsafe impl WasmTy for Rooted<ExternRef> {
         self.wasm_ty_store(store, ptr, ValRaw::externref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         Self::wasm_ty_load(store, ptr.get_externref(), ExternRef::from_cloned_gc_ref)
     }
 }
@@ -646,7 +648,7 @@ unsafe impl WasmTy for Option<Rooted<ExternRef>> {
         <Rooted<ExternRef>>::wasm_ty_option_store(self, store, ptr, ValRaw::externref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         <Rooted<ExternRef>>::wasm_ty_option_load(
             store,
             ptr.get_externref(),
@@ -680,7 +682,7 @@ unsafe impl WasmTy for OwnedRooted<ExternRef> {
         self.wasm_ty_store(store, ptr, ValRaw::externref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         Self::wasm_ty_load(store, ptr.get_externref(), ExternRef::from_cloned_gc_ref)
     }
 }
@@ -711,7 +713,7 @@ unsafe impl WasmTy for Option<OwnedRooted<ExternRef>> {
         <OwnedRooted<ExternRef>>::wasm_ty_option_store(self, store, ptr, ValRaw::externref)
     }
 
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Self {
+    unsafe fn load(store: &mut AutoAssertNoGc<'_>, ptr: &ValRaw) -> Result<Self> {
         <OwnedRooted<ExternRef>>::wasm_ty_option_load(
             store,
             ptr.get_externref(),

@@ -16,8 +16,8 @@ use crate::machinst::isle::*;
 use crate::machinst::{CallInfo, MachLabel, Reg, TryCallInfo, non_writable_value_regs};
 use crate::{
     ir::{
-        AtomicRmwOp, BlockCall, Endianness, Inst, InstructionData, KnownSymbol, MemFlagsData,
-        Opcode, TrapCode, Value, ValueList, condcodes::*, immediates::*, types::*,
+        BlockCall, Endianness, Inst, InstructionData, KnownSymbol, MemFlagsData, Opcode, TrapCode,
+        Value, ValueList, condcodes::*, immediates::*, types::*,
     },
     isa::CallConv,
     machinst::{
@@ -189,6 +189,12 @@ impl generated_code::Context for IsleContext<'_, '_, MInst, S390xBackend> {
         dest: CallInstDest,
         uses: CallArgList,
     ) -> BoxReturnCallInfo {
+        assert_eq!(
+            self.lower_ctx.abi().call_conv(),
+            CallConv::Tail,
+            "`return_call` is only supported with the `tail` calling convention on s390x"
+        );
+
         let callee_pop_size = self.lower_ctx.sigs()[sig].sized_stack_arg_space();
         self.lower_ctx
             .abi_mut()
@@ -519,6 +525,13 @@ impl generated_code::Context for IsleContext<'_, '_, MInst, S390xBackend> {
         let constant = self.u64_from_inverted_value(val)?;
         let imm = UImm32Shifted::maybe_from_u64(constant)?;
         Some(imm.negate_bits())
+    }
+
+    #[inline]
+    fn lxa_shift_from_value(&mut self, val: Value) -> Option<u8> {
+        let constant = self.u64_from_value(val)?;
+        let imm = u8::try_from(constant).ok()?;
+        if imm <= 4 { Some(imm) } else { None }
     }
 
     #[inline]

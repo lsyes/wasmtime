@@ -1,7 +1,9 @@
 //! LoongArch64 ISA: binary code emission.
 
-use crate::ir::{self, MemFlags, TrapCode};
+use crate::binemit::CodeOffset;
+use crate::ir::{MemFlags, TrapCode};
 use crate::isa::loongarch64::inst::*;
+use crate::machinst::{MachBuffers, StackMapEmitter};
 use cranelift_control::ControlPlane;
 
 pub struct EmitInfo {
@@ -26,14 +28,17 @@ impl EmitInfo {
 /// State carried between emissions of a sequence of instructions.
 #[derive(Default, Clone, Debug)]
 pub struct EmitState {
-    /// The user stack map for the upcoming instruction, as provided to
-    /// `pre_safepoint()`.
-    user_stack_map: Option<ir::UserStackMap>,
+    /// Tracks user stack maps for safepoint instructions.
+    stack_maps: StackMapEmitter<Inst>,
 
     /// Only used during fuzz-testing.
     ctrl_plane: ControlPlane,
 
     frame_layout: FrameLayout,
+
+    /// Offset of the return address of the call currently being emitted, for
+    /// post-call debug tags.
+    post_call_debug_tag_offset: Option<CodeOffset>,
 }
 
 impl MachInstEmitState<Inst> for EmitState {
@@ -42,14 +47,15 @@ impl MachInstEmitState<Inst> for EmitState {
         ctrl_plane: ControlPlane,
     ) -> Self {
         EmitState {
-            user_stack_map: None,
+            stack_maps: StackMapEmitter::default(),
             ctrl_plane,
             frame_layout: abi.frame_layout().clone(),
+            post_call_debug_tag_offset: None,
         }
     }
 
-    fn pre_safepoint(&mut self, user_stack_map: Option<ir::UserStackMap>) {
-        self.user_stack_map = user_stack_map;
+    fn stack_map_emitter(&mut self) -> &mut StackMapEmitter<Inst> {
+        &mut self.stack_maps
     }
 
     fn ctrl_plane_mut(&mut self) -> &mut ControlPlane {
@@ -63,17 +69,15 @@ impl MachInstEmitState<Inst> for EmitState {
     fn frame_layout(&self) -> &FrameLayout {
         &self.frame_layout
     }
-}
 
-impl EmitState {
-    fn take_stack_map(&mut self) -> Option<ir::UserStackMap> {
-        self.user_stack_map.take()
+    fn post_call_debug_tag_offset_mut(&mut self) -> &mut Option<CodeOffset> {
+        &mut self.post_call_debug_tag_offset
     }
 }
 
 /// Emit a `lu12i.w`/`ori`/`lu32i.d`/`lu52i.d` sequence materializing `value` in
 /// `rd`.  This is the shortest sequence for the value.
-pub(crate) fn emit_load_imm(sink: &mut MachBuffer<Inst>, rd: Writable<Reg>, value: u64) {
+pub(crate) fn emit_load_imm(sink: &mut MachBuffers<Inst>, rd: Writable<Reg>, value: u64) {
     let rd = rd.to_reg();
     if value == 0 {
         sink.put4(enc_rri12(
@@ -115,7 +119,7 @@ pub(crate) fn emit_load_imm(sink: &mut MachBuffer<Inst>, rd: Writable<Reg>, valu
 
 /// Emit the code to materialize `mem`'s address in `rd`.
 fn emit_materialize_addr(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     state: &mut EmitState,
     rd: Writable<Reg>,
     mem: &AMode,
@@ -146,14 +150,15 @@ fn emit_materialize_addr(
     let label = mem
         .get_label_with_sink(sink)
         .expect("AMode without base or label");
-    sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Pcala32);
+    let off = sink.cur_offset();
+    sink.use_label_at_offset(off, label, LabelUse::Pcala32);
     let rd = rd.to_reg();
     sink.put4(enc_ri20(alu_imm20_base(AluOPRRImm20::Pcaddu12i), rd, 0));
     sink.put4(enc_rri12(alu_rri12_base(AluOPRRI::AddiD), rd, rd, 0));
 }
 
 /// Emit a load, handling out-of-range offsets and PC-relative addresses.
-fn emit_load(sink: &mut MachBuffer<Inst>, state: &mut EmitState, inst: &Inst) {
+fn emit_load(sink: &mut MachBuffers<Inst>, state: &mut EmitState, inst: &Inst) {
     let Inst::Load {
         rd,
         op,
@@ -202,7 +207,7 @@ fn emit_load(sink: &mut MachBuffer<Inst>, state: &mut EmitState, inst: &Inst) {
     }
 }
 
-fn emit_store(sink: &mut MachBuffer<Inst>, state: &mut EmitState, inst: &Inst) {
+fn emit_store(sink: &mut MachBuffers<Inst>, state: &mut EmitState, inst: &Inst) {
     let Inst::Store { to, op, flags, src } = inst else {
         unreachable!()
     };
@@ -243,7 +248,7 @@ fn emit_store(sink: &mut MachBuffer<Inst>, state: &mut EmitState, inst: &Inst) {
 /// Emit a vector load (`vld`) or store (`vst`) of `op`, handling out-of-range
 /// offsets and PC-relative addresses.
 fn emit_vec_load(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     state: &mut EmitState,
     rd: Writable<Reg>,
     flags: MemFlagsData,
@@ -259,7 +264,7 @@ fn emit_vec_load(
 }
 
 fn emit_vec_store(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     state: &mut EmitState,
     flags: MemFlagsData,
     src: Reg,
@@ -278,7 +283,7 @@ fn emit_vec_store(
 /// load/store.  Out-of-range offsets are materialized into the scratch
 /// register with a 64-bit constant load and an add.
 fn emit_vec_mem_base(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     state: &mut EmitState,
     mem: &AMode,
 ) -> (Reg, i64) {
@@ -309,7 +314,7 @@ impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
+    fn emit(&self, sink: &mut MachBuffers<Inst>, emit_info: &Self::Info, state: &mut EmitState) {
         let _ = emit_info;
         let start_off = sink.cur_offset();
         self.emit_impl(sink, emit_info, state);
@@ -341,7 +346,7 @@ impl MachInstEmit for Inst {
 }
 
 impl Inst {
-    fn emit_impl(&self, sink: &mut MachBuffer<Inst>, emit_info: &EmitInfo, state: &mut EmitState) {
+    fn emit_impl(&self, sink: &mut MachBuffers<Inst>, emit_info: &EmitInfo, state: &mut EmitState) {
         let _ = emit_info;
         match self {
             Inst::Nop => sink.put4(0x0340_0000),
@@ -649,9 +654,9 @@ impl Inst {
                 sink.put4(enc_b(OP_BL, 0));
                 let _ = start;
 
-                if let Some(s) = state.take_stack_map() {
+                if let Some(s) = state.stack_maps.take(sink) {
                     let offset = sink.cur_offset();
-                    sink.push_user_stack_map(state, offset, s);
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
@@ -662,6 +667,7 @@ impl Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 let callee_pop_size = i32::try_from(info.callee_pop_size).unwrap();
                 if callee_pop_size > 0 {
@@ -690,9 +696,9 @@ impl Inst {
             Inst::CallInd { info } => {
                 sink.put4(enc_jirl(link_reg(), info.dest, 0));
 
-                if let Some(s) = state.take_stack_map() {
+                if let Some(s) = state.stack_maps.take(sink) {
                     let offset = sink.cur_offset();
-                    sink.push_user_stack_map(state, offset, s);
+                    state.stack_maps.push(sink, &state.frame_layout, offset, s);
                 }
 
                 if let Some(try_call) = info.try_call_info.as_ref() {
@@ -703,6 +709,7 @@ impl Inst {
                 } else {
                     sink.add_call_site();
                 }
+                state.post_call_debug_tag_offset = Some(sink.cur_offset());
 
                 let callee_pop_size = i32::try_from(info.callee_pop_size).unwrap();
                 if callee_pop_size > 0 {
@@ -842,6 +849,23 @@ impl Inst {
                 sink.add_trap(*trap_code);
                 sink.put_data(Inst::TRAP_OPCODE);
             }
+            Inst::StackLimitJump { limit, handler } => {
+                // bgeu $sp, limit, .ok ; b handler ; .ok:
+                let ok = sink.get_label();
+                Inst::CondBr {
+                    taken: CondBrTarget::Label(ok),
+                    not_taken: CondBrTarget::Fallthrough,
+                    kind: IntegerCompare {
+                        kind: IntCC::UnsignedGreaterThanOrEqual,
+                        rs1: stack_reg(),
+                        rs2: *limit,
+                    },
+                }
+                .emit(sink, emit_info, state);
+                sink.add_reloc(Reloc::LArchBranch26, &**handler, 0);
+                sink.put4(enc_b(OP_B, 0));
+                sink.bind_label(ok, &mut state.ctrl_plane);
+            }
             Inst::Jirl { rd, base, offset } => {
                 sink.put4(enc_jirl(rd.to_reg(), *base, *offset));
             }
@@ -912,7 +936,8 @@ impl Inst {
                 sink.put_data(data);
             }
             Inst::LabelAddress { dst, label } => {
-                sink.use_label_at_offset(sink.cur_offset(), *label, LabelUse::Pcala32);
+                let off = sink.cur_offset();
+                sink.use_label_at_offset(off, *label, LabelUse::Pcala32);
                 sink.put4(enc_ri20(
                     alu_imm20_base(AluOPRRImm20::Pcaddu12i),
                     dst.to_reg(),
@@ -1360,7 +1385,7 @@ impl Inst {
 }
 
 fn emit_cond_branch(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     state: &mut EmitState,
     kind: IntegerCompare,
     label: MachLabel,
@@ -1370,12 +1395,14 @@ fn emit_cond_branch(
     if is_zero_reg(kind.rs2) {
         match kind.kind {
             IntCC::Equal => {
-                sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Branch21);
+                let off = sink.cur_offset();
+                sink.use_label_at_offset(off, label, LabelUse::Branch21);
                 sink.put4(enc_cond21_zero(OP_BEQZ, kind.rs1, 0));
                 return;
             }
             IntCC::NotEqual => {
-                sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Branch21);
+                let off = sink.cur_offset();
+                sink.use_label_at_offset(off, label, LabelUse::Branch21);
                 sink.put4(enc_cond21_zero(OP_BNEZ, kind.rs1, 0));
                 return;
             }
@@ -1391,31 +1418,36 @@ fn emit_cond_branch(
         IntCC::UnsignedGreaterThanOrEqual => OP_BGEU,
         // Normalize the remaining conditions by swapping the operands.
         IntCC::SignedGreaterThan => {
-            sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Branch16);
+            let off = sink.cur_offset();
+            sink.use_label_at_offset(off, label, LabelUse::Branch16);
             sink.put4(enc_cond16(OP_BLT, kind.rs2, kind.rs1, 0));
             return;
         }
         IntCC::SignedLessThanOrEqual => {
-            sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Branch16);
+            let off = sink.cur_offset();
+            sink.use_label_at_offset(off, label, LabelUse::Branch16);
             sink.put4(enc_cond16(OP_BGE, kind.rs2, kind.rs1, 0));
             return;
         }
         IntCC::UnsignedGreaterThan => {
-            sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Branch16);
+            let off = sink.cur_offset();
+            sink.use_label_at_offset(off, label, LabelUse::Branch16);
             sink.put4(enc_cond16(OP_BLTU, kind.rs2, kind.rs1, 0));
             return;
         }
         IntCC::UnsignedLessThanOrEqual => {
-            sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Branch16);
+            let off = sink.cur_offset();
+            sink.use_label_at_offset(off, label, LabelUse::Branch16);
             sink.put4(enc_cond16(OP_BGEU, kind.rs2, kind.rs1, 0));
             return;
         }
     };
-    sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Branch16);
+    let off = sink.cur_offset();
+    sink.use_label_at_offset(off, label, LabelUse::Branch16);
     sink.put4(enc_cond16(base, kind.rs1, kind.rs2, 0));
 }
 
-fn emit_popcnt(sink: &mut MachBuffer<Inst>, rd: Reg, rs: Reg, ty: Type) {
+fn emit_popcnt(sink: &mut MachBuffers<Inst>, rd: Reg, rs: Reg, ty: Type) {
     if ty.bits() <= 32 {
         // Zero-extend just the bits of the value's type: the SWAR sequence
         // below then counts exactly the bits within the declared width.
@@ -1502,7 +1534,7 @@ fn emit_popcnt(sink: &mut MachBuffer<Inst>, rd: Reg, rs: Reg, ty: Type) {
 }
 
 fn emit_return_call_common_sequence<T>(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
     info: &ReturnCallInfo<T>,
@@ -1510,7 +1542,10 @@ fn emit_return_call_common_sequence<T>(
     // Emit a conservative island if the tail-call sequence is large.
     let mut buffer = MachBuffer::new();
     let mut fake_state = state.clone();
-    return_call_emit_impl(&mut buffer, emit_info, &mut fake_state, info);
+    {
+        let mut buffers = MachBuffers::text_only(&mut buffer);
+        return_call_emit_impl(&mut buffers, emit_info, &mut fake_state, info);
+    }
     let buffer = buffer.finish(&Default::default(), &mut Default::default());
     let length = buffer.data().len() as u32;
     if sink.island_needed(length) {
@@ -1523,7 +1558,7 @@ fn emit_return_call_common_sequence<T>(
 }
 
 fn return_call_emit_impl<T>(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     emit_info: &EmitInfo,
     state: &mut EmitState,
     info: &ReturnCallInfo<T>,
@@ -1603,7 +1638,7 @@ fn fscratch2() -> Reg {
 }
 
 /// Load a floating-point constant (given by its bit pattern) into an FPR.
-fn emit_fconst(sink: &mut MachBuffer<Inst>, ty: Type, bits: u64, dst: Reg) {
+fn emit_fconst(sink: &mut MachBuffers<Inst>, ty: Type, bits: u64, dst: Reg) {
     emit_load_imm(sink, writable_spilltmp_reg(), bits);
     let base = match ty {
         F32 => 0x0114_a400, // movgr2fr.w
@@ -1613,24 +1648,25 @@ fn emit_fconst(sink: &mut MachBuffer<Inst>, ty: Type, bits: u64, dst: Reg) {
     sink.put4(enc_rr(base, dst, spilltmp_reg()));
 }
 
-fn emit_fcmp(sink: &mut MachBuffer<Inst>, ty: Type, cond: FpuCond, rs1: Reg, rs2: Reg) {
+fn emit_fcmp(sink: &mut MachBuffers<Inst>, ty: Type, cond: FpuCond, rs1: Reg, rs2: Reg) {
     let base = fpucond_base(cond, ty);
     sink.put4(base | (reg_enc(rs1) << 5) | (reg_enc(rs2) << 10));
 }
 
-fn emit_branch_fcc(sink: &mut MachBuffer<Inst>, label: MachLabel, if_nonzero: bool) {
+fn emit_branch_fcc(sink: &mut MachBuffers<Inst>, label: MachLabel, if_nonzero: bool) {
     let base = if if_nonzero { OP_BCNEZ } else { OP_BCEQZ };
-    sink.use_label_at_offset(sink.cur_offset(), label, LabelUse::Branch21Fcc);
+    let off = sink.cur_offset();
+    sink.use_label_at_offset(off, label, LabelUse::Branch21Fcc);
     sink.put4(enc_cond21_fcc(base, 0, 0));
 }
 
-fn emit_b(sink: &mut MachBuffer<Inst>, label: MachLabel) {
+fn emit_b(sink: &mut MachBuffers<Inst>, label: MachLabel) {
     let start = sink.cur_offset();
     sink.use_label_at_offset(start, label, LabelUse::Branch26);
     sink.put4(enc_b(OP_B, 0));
 }
 
-fn emit_ftint(sink: &mut MachBuffer<Inst>, from: Type, to: Type, dst: Reg, src: Reg) {
+fn emit_ftint(sink: &mut MachBuffers<Inst>, from: Type, to: Type, dst: Reg, src: Reg) {
     let (op, mov) = match (to, from) {
         (I32, F32) => (FpuOPRR::FtintRzWS, 0x0114_b400),
         (I32, F64) => (FpuOPRR::FtintRzWD, 0x0114_b400),
@@ -1643,7 +1679,7 @@ fn emit_ftint(sink: &mut MachBuffer<Inst>, from: Type, to: Type, dst: Reg, src: 
 }
 
 fn emit_cvt_float_to_int(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     state: &mut EmitState,
     rd: Reg,
     rs: Reg,
@@ -1863,7 +1899,7 @@ fn emit_cvt_float_to_int(
 }
 
 fn emit_cvt_int_to_float(
-    sink: &mut MachBuffer<Inst>,
+    sink: &mut MachBuffers<Inst>,
     state: &mut EmitState,
     rd: Reg,
     rs: Reg,
@@ -1918,7 +1954,8 @@ fn emit_cvt_int_to_float(
     // Unsigned 64-bit sources need a fixup for values with the top bit set.
     let label_high = sink.get_label();
     let label_done = sink.get_label();
-    sink.use_label_at_offset(sink.cur_offset(), label_high, LabelUse::Branch16);
+    let off = sink.cur_offset();
+    sink.use_label_at_offset(off, label_high, LabelUse::Branch16);
     sink.put4(enc_cond16(OP_BLT, rs, zero_reg(), 0));
     sink.put4(enc_rr(0x0114_a800, fscratch(), rs));
     sink.put4(enc_rr(fpu_rr_base(ffint, to), rd, fscratch()));

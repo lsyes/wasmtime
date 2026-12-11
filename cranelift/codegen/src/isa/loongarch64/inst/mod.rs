@@ -1070,6 +1070,11 @@ fn loongarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor
         Inst::Fence { .. } => {}
         Inst::Ebreak => {}
         Inst::Udf { .. } => {}
+        Inst::StackLimitJump { .. } => {
+            // Only generated in the prologue, after register allocation, using
+            // fixed registers that are not visible to regalloc.
+            unreachable!("only generated after register allocation")
+        }
         Inst::Jirl { rd, base, .. } => {
             collector.reg_use(base);
             collector.reg_def(rd);
@@ -1809,6 +1814,9 @@ impl Inst {
             Inst::Fence { pred, succ } => write!(out, "dbar {pred},{succ}").unwrap(),
             Inst::Ebreak => write!(out, "break").unwrap(),
             Inst::Udf { trap_code } => write!(out, "udf {trap_code:?}").unwrap(),
+            Inst::StackLimitJump { limit, handler } => {
+                write!(out, "bgeu $sp,{},$ok ; b {:?} ; $ok:", r(*limit), handler).unwrap()
+            }
             Inst::Jirl { rd, base, offset } => {
                 write!(out, "jirl {}, {}, {offset}", wr(*rd), r(*base)).unwrap()
             }

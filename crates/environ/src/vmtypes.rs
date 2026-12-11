@@ -358,39 +358,6 @@ macro_rules! for_each_vm_type {
                 /// yield if running asynchronously.
                 pub epoch_deadline: UnsafeCell<u64>,
 
-                /// The "store version".
-                ///
-                /// This is used to test whether stack-frame handles referring to
-                /// suspended stack frames remain valid.
-                ///
-                /// The invariant that this upward-counting number must satisfy
-                /// is: the number must be incremented whenever execution starts
-                /// or resumes in the `Store` or when any stack is
-                /// dropped/freed. That way, if we take a reference to some
-                /// suspended stack frame and track the "version" at the time we
-                /// took that reference, if the version still matches, we can be
-                /// sure that nothing could have unwound the referenced Wasm
-                /// frame.
-                ///
-                /// This version number is incremented in exactly one place: the
-                /// Wasm-to-host trampolines, after return from host code. Note
-                /// that this captures both the normal "return into Wasm" case
-                /// (where Wasm frames can subsequently return normally and thus
-                /// invalidate frames), and the "trap/exception unwinds Wasm
-                /// frames" case, which is done internally via the `raise` libcall
-                /// invoked after the main hostcall returns an error, and after we
-                /// increment this version number.
-                ///
-                /// Note that this also handles the fiber/future-drop case because
-                /// because we *always* return into the trampoline to clean up;
-                /// that trampoline immediately raises an error and uses the
-                /// longjmp-like unwind within Cranelift frames to skip over all
-                /// the guest Wasm frames, but not before it increments the
-                /// store's execution version number.
-                ///
-                /// This field is in use only if guest debugging is enabled.
-                pub execution_version: u64,
-
                 /// Current stack limit of the wasm module.
                 ///
                 /// For more information see `crates/cranelift/src/lib.rs`.
@@ -520,6 +487,72 @@ macro_rules! for_each_vm_type {
                 ///
                 /// NB: `UnsafeCell` because JIT code writes to this field.
                 pub lazy_lenders_len: UnsafeCell<usize>,
+
+                /// The control block of the record/replay guest activation that
+                /// is currently running, if any.
+                ///
+                /// The replay driver installs this before every resumption of an
+                /// activation, and `FuncKey::ReplayHostCall` trampolines read it.
+                /// Like `component_context` it is present even without the `rr`
+                /// feature to keep `VMOffsets` unconditional.
+                pub replay_control: Option<VmPtr<VMReplayControl>>,
+
+                /// Nonzero while the store records its execution.
+                ///
+                /// Trampolines compiled for record/replay engines check it
+                /// before calling the `rr_enter` and `rr_leave` builtins. Like
+                /// `replay_control` it is present even without the `rr` feature.
+                pub recording: u32,
+            }
+
+            /// The fixed-layout state shared between a record/replay guest
+            /// activation's raw fiber and the replay driver.
+            ///
+            /// Each activation owns one at a stable address for its entire
+            /// lifetime. The activation's generated code communicates with the
+            /// driver only through this structure and the fiber switch routine.
+            #[derive(Debug)]
+            #[repr(C)]
+            #[snake_name = vm_replay_control]
+            pub struct VMReplayControl {
+                /// The fiber switch routine, called with the C calling convention
+                /// and `switch_arg` to yield to the driver.
+                pub switch: VmPtr<u8>,
+
+                /// The argument for `switch`.
+                pub switch_arg: VmPtr<u8>,
+
+                /// The function that the activation calls, with the array calling
+                /// convention.
+                pub entry: VmPtr<VMFuncRef>,
+
+                /// The caller vmctx for `entry`.
+                pub entry_caller: VmPtr<VMOpaqueContext>,
+
+                /// The argument and result storage for `entry`.
+                pub entry_values: VmPtr<ValRaw>,
+
+                /// The capacity of `entry_values`, in `ValRaw`s.
+                pub entry_values_len: usize,
+
+                /// Why the activation last yielded: an `RrYield`, or 0 if it has
+                /// not yielded since the driver last resumed it.
+                pub reason: u32,
+
+                /// Set by the driver before resuming a host call: 1 if the call
+                /// succeeded and 0 if it raised an error. This is the array
+                /// calling convention's `bool` result, which the host-call
+                /// trampoline returns as-is.
+                pub host_succeeded: u8,
+
+                /// The host function context of the pending host call.
+                pub host_callee: Option<VmPtr<VMOpaqueContext>>,
+
+                /// The array-call storage of the pending host call.
+                pub host_values: Option<VmPtr<ValRaw>>,
+
+                /// The capacity of `host_values`, in `ValRaw`s.
+                pub host_values_len: usize,
             }
 
             /// JIT-visible representation of the store's current thread for the component

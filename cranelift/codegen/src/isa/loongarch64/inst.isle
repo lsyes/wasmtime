@@ -245,6 +245,13 @@
     (Udf
       (trap_code TrapCode))
 
+    ;; A stack-limit check that, if `sp` is below `limit`, jumps to the
+    ;; colocated function `handler`; otherwise falls through.  Only generated
+    ;; in the prologue, after register allocation.
+    (StackLimitJump
+      (limit Reg)
+      (handler BoxExternalName))
+
     ;; An indirect branch/jump through a register.
     (Jirl
       (rd WritableReg)

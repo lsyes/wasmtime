@@ -55,7 +55,7 @@ indexmap = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 smallvec = { workspace = true, optional = true }
 bitflags = { workspace = true }
-foldhash = { workspace = true, optional = true }
+foldhash = { workspace = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
 bytes = { workspace = true, optional = true }
 
@@ -101,6 +101,9 @@ libtest-mimic = { workspace = true }
 cranelift-native = { workspace = true }
 wasmtime-test-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "rt-multi-thread"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
 
 [build-dependencies]
 cc = { workspace = true, optional = true }
@@ -300,7 +303,7 @@ runtime = [
 #
 # You can additionally configure which GC implementations are enabled via the
 # `gc-drc`, `gc-null`, and `gc-copying` features.
-gc = ["wasmtime-environ/gc", "dep:foldhash"]
+gc = ["wasmtime-environ/gc"]
 
 # Enable the deferred reference counting garbage collector.
 gc-drc = ["gc", "wasmtime-environ/gc-drc"]
@@ -438,11 +441,9 @@ debug = [
 # Enables support for defining compile-time builtins.
 compile-time-builtins = ['anyhow', 'dep:wasm-compose']
 
-# Enable support for the common base infrastructure of record/replay
-rr = [
-  "component-model",
-  "wasmtime-environ/rr"
-]
+# Experimental record/replay of core Wasm and (with `component-model`)
+# component execution.
+rr = ["async", "gc", "wasmtime-environ/rr"]
 
 # Enable support for the `Store::task_group_hook` function which registers a
 # hook to be notified when host->guest task "groups" are created, entered,

@@ -1,8 +1,8 @@
 //! GC-related methods for stores.
 
 use crate::RootSet;
+use crate::bail_bug;
 use crate::error::{Context, ensure};
-use crate::hash_map::HashMap;
 use crate::module::ModuleRegistry;
 use crate::store::{
     Asyncness, AutoAssertNoGc, InstanceId, StoreOpaque, StoreResourceLimiter, yield_now,
@@ -21,8 +21,8 @@ use core::mem::ManuallyDrop;
 use core::num::NonZeroU32;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
+use wasmtime_environ::DefinedTagIndex;
 use wasmtime_environ::packed_option::ReservedValue;
-use wasmtime_environ::{DefinedTagIndex, VMSharedTypeIndex};
 
 #[derive(Default)]
 pub(crate) struct StoreGcData {
@@ -44,28 +44,6 @@ pub(crate) struct StoreGcData {
     /// refinement of `VMGcRef`, but rooting APIs right now make it difficult to
     /// work with that directly so this is stored as `VMGcRef` instead.
     pending_exception: Option<VMGcRef>,
-
-    /// A store-local cache of engine-level subtype checks.
-    ///
-    /// Dynamic subtype checks (e.g. for `ref.cast` instructions) consult the
-    /// engine's type registry, which is protected by a read-write lock.
-    /// Testing locally shows that parallel readers take a significant
-    /// performance hit when using this lock (as measured with `wasmtime
-    /// serve`). Thus this cache is intended to serve as a fast path where the
-    /// lock need not be hit at all.
-    ///
-    /// Note that the size of this cache is currently bounded to a fixed size.
-    /// Once this cache is full then all future consultations which aren't in
-    /// the cache go upstream to the engine itself (slow). In the future
-    /// this'll either be removed entirely (see #13484) or will have some sort
-    /// of LRU-like behavior.
-    ///
-    /// FIXME(#13484) this field is a temporary workaround for a "true
-    /// solution" where supertypes are stored inline in a compiled-code-visible
-    /// location which means that a libcall isn't needed at all (nor
-    /// synchronization) to determine subtype/supertype relationships.
-    subtype_check_cache:
-        HashMap<(VMSharedTypeIndex, VMSharedTypeIndex), bool, foldhash::fast::FixedState>,
 }
 
 impl<T> Store<T> {
@@ -332,14 +310,14 @@ impl StoreOpaque {
         if self
             .gc_store
             .as_ref()
-            .map_or(false, |gc| gc.gc_heap.needs_gc_before_next_growth())
+            .map_or(false, |gc| gc.gc_heap.get().needs_gc_before_next_growth())
         {
             self.do_gc(asyncness).await?;
             debug_assert!(
                 !self
                     .gc_store
                     .as_ref()
-                    .map_or(false, |gc| gc.gc_heap.needs_gc_before_next_growth()),
+                    .map_or(false, |gc| gc.gc_heap.get().needs_gc_before_next_growth()),
                 "needs_gc_before_next_growth should return false after a GC"
             );
         }
@@ -418,7 +396,9 @@ impl StoreOpaque {
         impl<'a> TakenGcHeap<'a> {
             fn new(store: &'a mut StoreOpaque) -> TakenGcHeap<'a> {
                 TakenGcHeap {
-                    memory: ManuallyDrop::new(store.unwrap_gc_store_mut().gc_heap.take_memory()),
+                    memory: ManuallyDrop::new(
+                        store.unwrap_gc_store_mut().gc_heap.get_mut().take_memory(),
+                    ),
                     store,
                     delta_bytes_grown: 0,
                 }
@@ -433,10 +413,14 @@ impl StoreOpaque {
                 // taken when this was created so it should be safe to place
                 // back inside the GC heap.
                 unsafe {
-                    self.store.unwrap_gc_store_mut().gc_heap.replace_memory(
-                        ManuallyDrop::take(&mut self.memory),
-                        self.delta_bytes_grown,
-                    );
+                    self.store
+                        .unwrap_gc_store_mut()
+                        .gc_heap
+                        .get_mut()
+                        .replace_memory(
+                            ManuallyDrop::take(&mut self.memory),
+                            self.delta_bytes_grown,
+                        );
                 }
             }
         }
@@ -456,11 +440,7 @@ impl StoreOpaque {
     /// Attempt an allocation, if it fails due to GC OOM, apply the
     /// grow-or-collect heuristic and retry.
     ///
-    /// The heuristic is:
-    /// - If the last post-collection heap usage is less than half the current
-    ///   capacity, collect first, then retry. If that still fails, grow and
-    ///   retry one final time.
-    /// - Otherwise, grow first and retry.
+    /// See [`GcAlloc`] for more information.
     pub(crate) async fn retry_after_gc_async<T, U>(
         &mut self,
         mut limiter: Option<&mut StoreResourceLimiter<'_>>,
@@ -471,72 +451,14 @@ impl StoreOpaque {
     where
         T: Send + Sync + 'static,
     {
-        self.ensure_gc_store(limiter.as_deref_mut()).await?;
-
-        match alloc_func(self, value) {
-            Ok(x) => Ok(x),
-            Err(e) => match e.downcast::<crate::GcHeapOutOfMemory<T>>() {
-                Ok(oom) => {
-                    log::trace!("Got GC heap OOM: {oom}");
-
-                    let (value, oom) = oom.take_inner();
-                    let bytes_needed = oom.bytes_needed();
-
-                    let mut store = WithoutGcZealAllocCounter::new(self);
-
-                    let allocatable_bytes = store
-                        .gc_store
-                        .as_ref()
-                        .map_or(0, |gc_store| gc_store.gc_heap_allocatable_bytes());
-                    let last_gc_heap_usage = store.gc_store.as_ref().map_or(0, |gc_store| {
-                        gc_store.last_post_gc_allocated_bytes.unwrap_or(0)
-                    });
-
-                    if should_collect_first(bytes_needed, allocatable_bytes, last_gc_heap_usage) {
-                        log::trace!(
-                            "Collecting first, then retrying; growing GC heap if collecting didn't \
-                             free up enough space, then retrying again"
-                        );
-                        store
-                            .gc(limiter.as_deref_mut(), None, None, asyncness)
-                            .await?;
-
-                        match alloc_func(&mut store, value) {
-                            Ok(x) => Ok(x),
-                            Err(e) => match e.downcast::<crate::GcHeapOutOfMemory<T>>() {
-                                Ok(oom2) => {
-                                    // Collection wasn't enough; grow and try
-                                    // one final time.
-                                    let (value, _) = oom2.take_inner();
-                                    // Ignore error; we'll get one from
-                                    // `alloc_func` below if growth failed and
-                                    // failure to grow was fatal.
-                                    let _ =
-                                        store.grow_gc_heap(limiter, bytes_needed, asyncness).await;
-
-                                    alloc_func(&mut store, value)
-                                }
-                                Err(e) => Err(e),
-                            },
-                        }
-                    } else {
-                        log::trace!(
-                            "Grow GC heap first, collecting if growth failed, then retrying"
-                        );
-
-                        if let Err(e) = store
-                            .grow_gc_heap(limiter.as_deref_mut(), bytes_needed.max(1), asyncness)
-                            .await
-                        {
-                            log::trace!("growing GC heap failed: {e}");
-                            store.gc(limiter, None, None, asyncness).await?;
-                        }
-
-                        alloc_func(&mut store, value)
-                    }
-                }
-                Err(e) => Err(e),
-            },
+        let mut alloc = GcAlloc::new(value, alloc_func);
+        loop {
+            if let Some(x) = alloc.try_alloc(self)? {
+                return Ok(x);
+            }
+            alloc
+                .make_room(self, limiter.as_deref_mut(), asyncness)
+                .await?;
         }
     }
 
@@ -548,7 +470,7 @@ impl StoreOpaque {
     ///
     /// GC barriers are not required by the caller of this function.
     pub(crate) fn set_pending_exception(&mut self, exnref: &VMGcRef) -> crate::Error {
-        debug_assert!(exnref.is_exnref(&*self.unwrap_gc_store_mut().gc_heap));
+        debug_assert!(exnref.is_exnref(&**self.unwrap_gc_store_mut().gc_heap.get()));
         let gc_store = self.gc_store.as_mut().unwrap();
         match gc_store.write_gc_ref(&mut self.gc_data.pending_exception, Some(exnref)) {
             Ok(()) => ThrownException.into(),
@@ -561,7 +483,7 @@ impl StoreOpaque {
     pub(crate) fn expose_pending_exception_to_wasm(&mut self) -> Option<NonZeroU32> {
         let exnref = self.gc_data.pending_exception.take()?;
         let gc_store = self.unwrap_gc_store_mut();
-        debug_assert!(exnref.is_exnref(&*gc_store.gc_heap));
+        debug_assert!(exnref.is_exnref(&**gc_store.gc_heap.get()));
         Some(gc_store.expose_gc_ref_to_wasm(exnref).unwrap())
     }
 
@@ -569,7 +491,7 @@ impl StoreOpaque {
     /// reference to the `Rooted` that's returned.
     fn take_pending_exception_rooted(&mut self) -> Option<Rooted<ExnRef>> {
         let vmexnref = self.gc_data.pending_exception.take()?;
-        debug_assert!(vmexnref.is_exnref(&*self.unwrap_gc_store().gc_heap));
+        debug_assert!(vmexnref.is_exnref(&**self.unwrap_gc_store().gc_heap.get()));
         let mut nogc = AutoAssertNoGc::new(self);
         Some(Rooted::new(&mut nogc, vmexnref))
     }
@@ -580,8 +502,8 @@ impl StoreOpaque {
         &mut self,
     ) -> Option<(InstanceId, DefinedTagIndex)> {
         let pending_exnref = self.gc_data.pending_exception.as_ref()?.unchecked_copy();
-        debug_assert!(pending_exnref.is_exnref(&*self.unwrap_gc_store_mut().gc_heap));
-        let mut store = AutoAssertNoGc::new(self);
+        debug_assert!(pending_exnref.is_exnref(&**self.unwrap_gc_store_mut().gc_heap.get()));
+        let store = AutoAssertNoGc::new(self);
 
         // Note that if the GC heap is corrupt this will return an error, and in
         // such as situation we return `None` here pretending that there's no
@@ -589,10 +511,7 @@ impl StoreOpaque {
         // later. This method is primarily called right now to determine if
         // there's a handler for an exception, and by returning `None` here this
         // turns into just any old embedder error.
-        let (instance, index) = pending_exnref
-            .into_exnref_unchecked()
-            .tag(&mut store)
-            .ok()?;
+        let (instance, index) = pending_exnref.into_exnref_unchecked().tag(&store).ok()?;
 
         // Validate the heap-derived indices: handler lookup only compares them
         // against live tags, so an unvalidated pair can match the wrong
@@ -775,13 +694,15 @@ impl StoreOpaque {
             "we should always get a valid frame pointer for Wasm frames"
         );
 
-        let (store_code, offset) = modules
-            .store_code_by_pc(pc)
-            .expect("should have store code for Wasm frame");
+        // Note that this frame may be running out of the engine's copy of
+        // code, rather than the store's, if it's a store-invariant function
+        // such as a trampoline; see `code_memory_by_pc`.
+        let (code, offset) = modules
+            .code_memory_by_pc(pc)
+            .expect("should have code for Wasm frame");
         let offset = u32::try_from(offset).unwrap();
 
-        let stack_map =
-            wasmtime_environ::StackMap::lookup(offset, store_code.code_memory().stack_map_data());
+        let stack_map = wasmtime_environ::StackMap::lookup(offset, code.stack_map_data());
 
         if let Some(stack_map) = stack_map {
             log::trace!(
@@ -798,7 +719,7 @@ impl StoreOpaque {
         }
 
         #[cfg(feature = "debug")]
-        if let Some(frame_table) = store_code.code_memory().frame_table() {
+        if let Some(frame_table) = code.frame_table() {
             for stack_slot in crate::debug::gc_refs_in_frame(frame_table, offset, fp) {
                 unsafe {
                     Self::trace_wasm_stack_slot(gc_roots_list, stack_slot);
@@ -842,6 +763,8 @@ impl StoreOpaque {
                 .concurrent_state_mut()
                 .trace_fiber_roots(modules, unwind, gc_roots_list);
         }
+
+        self.rr_trace_parked_roots(gc_roots_list);
 
         log::trace!("End trace GC roots :: Wasm stack");
     }
@@ -1048,9 +971,21 @@ impl StoreOpaque {
             };
         heap.attach(mem);
 
-        let gc_store = GcStore::new(index, heap, engine.tunables().gc_zeal_alloc_counter);
+        let gc_store = GcStore::new(
+            self.id(),
+            index,
+            heap,
+            engine.tunables().gc_zeal_alloc_counter,
+        );
         *self.vm_store_context.gc_heap.get_mut() = gc_store.vmmemory_definition();
         Ok(self.gc_store.insert(gc_store))
+    }
+
+    /// The pending exception, without taking it.
+    #[cfg(feature = "rr")]
+    pub(crate) fn peek_pending_exception(&self) -> Option<crate::Unrooted<ExnRef>> {
+        let exn = self.gc_data.pending_exception.as_ref()?;
+        Some(crate::Unrooted::new(self, exn))
     }
 
     /// Tests whether there is a pending exception.
@@ -1078,36 +1013,6 @@ impl StoreOpaque {
         self.gc_data
             .gc_roots
             .exit_lifo_scope(self.gc_store.as_mut(), scope);
-    }
-
-    /// Is type `sub` a subtype of `sup`?
-    ///
-    /// Equivalent to `self.engine().signatures().is_subtype(sub, sup)` but
-    /// caches results store-locally to avoid contention on the engine's type
-    /// registry lock. See the documentation of the `subtype_check_cache` field
-    /// for details.
-    pub(crate) fn is_subtype_cached(
-        &mut self,
-        sub: VMSharedTypeIndex,
-        sup: VMSharedTypeIndex,
-    ) -> bool {
-        const MAX_SIZE: usize = 1 << 16; // 64k entries
-
-        let key = (sub, sup);
-        let engine_answer = || self.engine.signatures().is_subtype(sub, sup);
-        if self.gc_data.subtype_check_cache.len() < MAX_SIZE {
-            *self
-                .gc_data
-                .subtype_check_cache
-                .entry(key)
-                .or_insert_with(engine_answer)
-        } else {
-            self.gc_data
-                .subtype_check_cache
-                .get(&key)
-                .copied()
-                .unwrap_or_else(engine_answer)
-        }
     }
 }
 
@@ -1141,6 +1046,195 @@ impl<'a> WithoutGcZealAllocCounter<'a> {
     pub fn new(store: &'a mut StoreOpaque) -> Self {
         let counter = store.replace_gc_zeal_alloc_counter(None);
         WithoutGcZealAllocCounter { store, counter }
+    }
+}
+
+/// State machine for a GC allocation which applies various heuristics around
+/// collection and growing the heap on failure.
+///
+/// This structure is intended to be a low-level source of truth of how to
+/// manage GC allocations on the heap from both the host and core wasm. This is
+/// called from manual host-side allocations as well as the `gc_alloc_raw`
+/// libcall for example.
+///
+/// The `F` type parameter is the actual allocation closure itself which
+/// receives both the store and `T`, and `T` is arbitrary user-provided state as
+/// needed. The `F` closure should fail with `GcHeapOutOfMemory<T>` if the
+/// allocation did not fail in a fatal manner.
+///
+/// The general structure of this type is to, in a loop, call `try_alloc` and on
+/// failure call `make_room`. Any error returned from these functions is fatal
+/// so `?` can be used to propagate errors.
+pub(crate) struct GcAlloc<T, F> {
+    value: Option<T>,
+    alloc: F,
+    bytes_needed: u64,
+    step: GcAllocStep,
+}
+
+/// Possible states in a [`GcAlloc`].
+///
+/// Note that the state machine here is intertwined with the expected protocol
+/// of `GcAlloc` itself which is a loop around `try_alloc` then `make_room` on
+/// failure. Consequently invocation of `make_room` implies an allocation
+/// failure, and success from `try_alloc` terminates the state machine
+/// because the `GcAlloc` is going to be thrown away. On allocation success
+/// the internal state isn't updated to say so, it's just assumed callers won't
+/// keep going.
+#[derive(Clone, Copy)]
+enum GcAllocStep {
+    /// Initial state: no allocation attempt has failed yet.
+    ///
+    /// On `try_alloc` failure, transitions to `Failed`.
+    ///
+    /// When following protocol `make_room` will never see this state, but for
+    /// completeness it works the same as `Failed` when `make_room` is called.
+    Initial,
+
+    /// An allocation attempt failed.
+    ///
+    /// On `try_alloc` failure, nothing state change.
+    ///
+    /// On `make_room` the heap has not been collected or grown yet, so a
+    /// heuristic is applied and the state transitions to either `Collected` or
+    /// `Done`.
+    Failed,
+
+    /// The GC heap has been collected.
+    ///
+    /// On `try_alloc` failure, nothing state change.
+    ///
+    /// On `make_room` this represents that the GC heap has already been
+    /// collected, so a growth is attempted and if so transitions to the `Done`
+    /// state.
+    Collected,
+
+    /// All steps to make room have been taken.
+    ///
+    /// On `try_alloc` failure, nothing state change.
+    ///
+    /// On `make_room` this represents that the GC heap has both been collected
+    /// and a growth was attempted, so there's no further possibility of
+    /// progress and a fatal error is unconditionally returned.
+    Done,
+}
+
+impl<T, U, F> GcAlloc<T, F>
+where
+    T: Send + Sync + 'static,
+    F: Fn(&mut StoreOpaque, T) -> Result<U>,
+{
+    /// Creates the state machine for allocating with `alloc`.
+    pub(crate) fn new(value: T, alloc: F) -> Self {
+        GcAlloc {
+            value: Some(value),
+            alloc,
+            bytes_needed: 0,
+            step: GcAllocStep::Initial,
+        }
+    }
+
+    /// Attempts the allocation, returning `None` if room must be made for it
+    /// with `make_room` first.
+    pub(crate) fn try_alloc(&mut self, store: &mut StoreOpaque) -> Result<Option<U>> {
+        if store.gc_store.is_none() {
+            return Ok(None);
+        }
+        let Some(value) = self.value.take() else {
+            bail_bug!("GC allocation retried after it finished");
+        };
+
+        // Don't let the GC zeal allocation counter force retries to fail.
+        let result = match self.step {
+            GcAllocStep::Initial => (self.alloc)(store, value),
+            _ => (self.alloc)(&mut WithoutGcZealAllocCounter::new(store), value),
+        };
+
+        match result {
+            Ok(x) => Ok(Some(x)),
+            Err(e) => match e.downcast::<GcHeapOutOfMemory<T>>() {
+                Ok(oom) => {
+                    log::trace!("Got GC heap OOM: {oom}");
+                    let (value, oom) = oom.take_inner();
+                    self.value = Some(value);
+                    self.bytes_needed = oom.bytes_needed();
+                    if let GcAllocStep::Initial = self.step {
+                        self.step = GcAllocStep::Failed;
+                    }
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            },
+        }
+    }
+
+    /// Takes the next step to make room for the allocation, failing with
+    /// `GcHeapOutOfMemory<T>` once all steps have been taken.
+    ///
+    /// Upon successful return from this function `try_alloc` should be called
+    /// again.
+    pub(crate) async fn make_room(
+        &mut self,
+        store: &mut StoreOpaque,
+        mut limiter: Option<&mut StoreResourceLimiter<'_>>,
+        asyncness: Asyncness,
+    ) -> Result<()> {
+        if store.gc_store.is_none() {
+            return store.ensure_gc_store(limiter).await.map(drop);
+        }
+
+        let bytes_needed = self.bytes_needed;
+        match self.step {
+            // If the heap hasn't been grown or collected yet then apply the
+            // `should_collect_first` first heuristic to figure out what should
+            // happen.
+            GcAllocStep::Initial | GcAllocStep::Failed => {
+                let gc_store = store.unwrap_gc_store();
+                let allocatable_bytes = gc_store.gc_heap_allocatable_bytes();
+                let last_gc_heap_usage = gc_store.last_post_gc_allocated_bytes.unwrap_or(0);
+
+                if should_collect_first(bytes_needed, allocatable_bytes, last_gc_heap_usage) {
+                    log::trace!(
+                        "Collecting first, then retrying; growing GC heap if collecting didn't \
+                         free up enough space, then retrying again"
+                    );
+                    store.gc(limiter, None, None, asyncness).await?;
+                    self.step = GcAllocStep::Collected;
+                } else {
+                    log::trace!("Grow GC heap first, collecting if growth failed, then retrying");
+                    if let Err(e) = store
+                        .grow_gc_heap(limiter.as_deref_mut(), bytes_needed.max(1), asyncness)
+                        .await
+                    {
+                        log::trace!("growing GC heap failed: {e}");
+                        store.gc(limiter, None, None, asyncness).await?;
+                    }
+                    self.step = GcAllocStep::Done;
+                }
+                Ok(())
+            }
+
+            // In this case the GC heap was previously collected, but allocation
+            // still failed, so grow the heap.
+            //
+            // Note that errors are ignored here because the final allocation
+            // attempt will fail if growth failed and failure to grow was
+            // fatal.
+            GcAllocStep::Collected => {
+                let _ = store.grow_gc_heap(limiter, bytes_needed, asyncness).await;
+                self.step = GcAllocStep::Done;
+                Ok(())
+            }
+
+            // Nothing further can be done for this allocation, so just return
+            // an error.
+            GcAllocStep::Done => {
+                let Some(value) = self.value.take() else {
+                    bail_bug!("GC allocation retried after it finished");
+                };
+                Err(GcHeapOutOfMemory::new(value, bytes_needed).into())
+            }
+        }
     }
 }
 

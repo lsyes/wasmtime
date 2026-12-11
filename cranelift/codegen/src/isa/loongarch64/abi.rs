@@ -245,6 +245,16 @@ impl ABIMachineSpec for LoongArch64MachineDeps {
         insts
     }
 
+    fn gen_stack_lower_bound_jump(
+        limit_reg: Reg,
+        handler: &ir::ExternalName,
+    ) -> SmallInstVec<Inst> {
+        smallvec![Inst::StackLimitJump {
+            limit: limit_reg,
+            handler: Box::new(handler.clone()),
+        }]
+    }
+
     fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Inst {
         Inst::LoadAddr {
             rd: into_reg,

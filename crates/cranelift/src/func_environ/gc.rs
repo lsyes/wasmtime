@@ -17,6 +17,7 @@ use cranelift_codegen::{
 use cranelift_entity::packed_option::ReservedValue;
 use cranelift_frontend::FunctionBuilder;
 use smallvec::{SmallVec, smallvec};
+use std::mem;
 use wasmtime_environ::{
     Collector, GcArrayLayout, GcLayout, GcStructLayout, GcTypeLayouts, I31_DISCRIMINANT,
     ModuleInternedTypeIndex, PtrSize, TagIndex, TypeIndex, VMGcKind, WasmCompositeInnerType,
@@ -27,7 +28,7 @@ use wasmtime_environ::{
 /// A trait for different collectors to emit any GC barriers they might require.
 pub trait GcCompiler {
     /// Get the GC type layouts for this GC compiler.
-    fn layouts(&self) -> &dyn GcTypeLayouts;
+    fn layouts(&self) -> &'static dyn GcTypeLayouts;
 
     /// Whether or not this `GcCompiler`'s collector can move objects.
     fn is_moving_collector(&self) -> bool;
@@ -37,7 +38,7 @@ pub trait GcCompiler {
     /// The array should be of the given type and its elements initialized as
     /// described by the given `ArrayInit`.
     fn alloc_uninit_array(
-        &mut self,
+        &self,
         func_env: &mut FuncEnvironment<'_>,
         builder: &mut FunctionBuilder<'_>,
         array_type_index: TypeIndex,
@@ -49,7 +50,7 @@ pub trait GcCompiler {
     /// The struct should be of the given type and its fields initialized to the
     /// given values.
     fn alloc_struct(
-        &mut self,
+        &self,
         func_env: &mut FuncEnvironment<'_>,
         builder: &mut FunctionBuilder<'_>,
         struct_type_index: TypeIndex,
@@ -64,7 +65,7 @@ pub trait GcCompiler {
     /// fill in. `tag_index` is used only to look up the appropriate
     /// exception object type.
     fn alloc_exn(
-        &mut self,
+        &self,
         func_env: &mut FuncEnvironment<'_>,
         builder: &mut FunctionBuilder<'_>,
         tag_index: TagIndex,
@@ -106,7 +107,7 @@ pub trait GcCompiler {
     /// This method should return the cloned GC reference (an instance of
     /// `VMGcRef`) of type `i32`.
     fn translate_read_gc_reference(
-        &mut self,
+        &self,
         func_env: &mut FuncEnvironment<'_>,
         builder: &mut FunctionBuilder,
         ty: WasmRefType,
@@ -146,62 +147,46 @@ pub trait GcCompiler {
     ///   `VMGcRef` of Cranelift type `i32`; not a `*mut VMGcRef`.
     ///
     /// * `flags`: The memory flags that should be used when accessing `dst`.
+    ///
+    /// * `initialized`: Whether `dst` points to initialized memory (e.g. a
+    ///   valid previous value). If not initialized then write barriers are
+    ///   skipped for example.
     fn translate_write_gc_reference(
-        &mut self,
+        &self,
         func_env: &mut FuncEnvironment<'_>,
         builder: &mut FunctionBuilder,
         ty: WasmRefType,
         dst: ir::Value,
         new_val: ir::Value,
         flags: ir::MemFlagsData,
+        initialized: Initialized,
     ) -> WasmResult<()>;
 
-    /// Same as [`Self::translate_write_gc_reference`] except that the
-    /// destination address has not been previously initialized.
-    ///
-    /// This will, for example, skip barriers on the destination address.
-    fn translate_init_gc_reference(
-        &mut self,
+    /// Used after `FuncEnvironment::block_gc` blocks a GC translation but then
+    /// goes out of scope so it's now allowed again.
+    fn translate_deferred_maybe_gc(
+        &self,
         func_env: &mut FuncEnvironment<'_>,
-        builder: &mut FunctionBuilder,
-        ty: WasmRefType,
-        dst: ir::Value,
-        new_val: ir::Value,
-        flags: ir::MemFlagsData,
-    ) -> WasmResult<()>;
-
-    /// Stores `val` into `addr` with the `ty` specified.
-    ///
-    /// This initializes a previously-uninitialized field, so barriers on the
-    /// value previously stored at `addr`, if necessary, should not be executed.
-    fn init_field(
-        &mut self,
-        func_env: &mut FuncEnvironment<'_>,
-        builder: &mut FunctionBuilder,
-        ty: WasmStorageType,
-        addr: ir::Value,
-        access: GcAccess,
-        val: ir::Value,
-    ) -> WasmResult<()>;
+        builder: &mut FunctionBuilder<'_>,
+    ) {
+        let _ = (func_env, builder);
+    }
 }
 
 mod copying;
 mod drc;
 mod null;
 
-/// Get the default GC compiler.
-pub fn gc_compiler(func_env: &mut FuncEnvironment<'_>) -> WasmResult<Box<dyn GcCompiler>> {
+/// Get the GC compiler for the configured collector.
+pub fn gc_compiler(func_env: &mut FuncEnvironment<'_>) -> WasmResult<&'static dyn GcCompiler> {
     // If this function requires a GC compiler, that is not too bad of an
     // over-approximation for it requiring a GC heap.
     func_env.needs_gc_heap = true;
 
     match func_env.tunables.collector {
-        Some(Collector::DeferredReferenceCounting) => Ok(Box::new(drc::DrcCompiler::default())),
-
-        Some(Collector::Null) => Ok(Box::new(null::NullCompiler::default())),
-
-        Some(Collector::Copying) => Ok(Box::new(copying::CopyingCompiler::default())),
-
+        Some(Collector::DeferredReferenceCounting) => Ok(&drc::DrcCompiler),
+        Some(Collector::Null) => Ok(&null::NullCompiler),
+        Some(Collector::Copying) => Ok(&copying::CopyingCompiler),
         None => Err(wasm_unsupported!(
             "support for GC types disabled at configuration time"
         )),
@@ -509,47 +494,14 @@ fn read_cont_ref_at_addr(
     ))
 }
 
-fn write_cont_ref_at_addr(
-    func_env: &mut FuncEnvironment<'_>,
-    builder: &mut FunctionBuilder<'_>,
-    ref_type: WasmRefType,
-    flags: ir::MemFlagsData,
-    field_addr: ir::Value,
-    contobj: ir::Value,
-) {
-    let id = intern_cont_ref(func_env, builder, ref_type, contobj);
-    builder.ins().store(flags, id, field_addr, 0);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Initialized {
+    Yes,
+    No,
 }
 
-fn write_func_ref_at_addr(
-    func_env: &mut FuncEnvironment<'_>,
-    builder: &mut FunctionBuilder<'_>,
-    ref_type: WasmRefType,
-    flags: ir::MemFlagsData,
-    field_addr: ir::Value,
-    func_ref: ir::Value,
-) -> WasmResult<()> {
-    // Convert the raw `funcref` into a `FuncRefTableId` for use in the
-    // GC heap.
-    let func_ref_id = intern_func_ref(func_env, builder, ref_type, func_ref)?;
-
-    // Store the id in the field.
-    builder.ins().store(flags, func_ref_id, field_addr, 0);
-
-    Ok(())
-}
-
-pub fn init_field_at_addr(
-    func_env: &mut FuncEnvironment<'_>,
-    builder: &mut FunctionBuilder<'_>,
-    field_ty: WasmStorageType,
-    field_addr: ir::Value,
-    access: GcAccess,
-    new_val: ir::Value,
-) -> WasmResult<()> {
-    gc_compiler(func_env)?.init_field(func_env, builder, field_ty, field_addr, access, new_val)
-}
-
+/// Stores `new_val` into the field at `field_addr`, using the write barrier
+/// that `initialized` calls for.
 pub fn write_field_at_addr(
     func_env: &mut FuncEnvironment<'_>,
     builder: &mut FunctionBuilder<'_>,
@@ -557,6 +509,7 @@ pub fn write_field_at_addr(
     field_addr: ir::Value,
     access: GcAccess,
     new_val: ir::Value,
+    initialized: Initialized,
 ) -> WasmResult<()> {
     // Data inside GC objects is always little endian.
     let flags = func_env
@@ -565,22 +518,34 @@ pub fn write_field_at_addr(
 
     match field_ty {
         WasmStorageType::I8 => {
+            assert_eq!(builder.func.dfg.value_type(new_val), ir::types::I32);
             builder.ins().istore8(flags, new_val, field_addr, 0);
         }
         WasmStorageType::I16 => {
+            assert_eq!(builder.func.dfg.value_type(new_val), ir::types::I32);
             builder.ins().istore16(flags, new_val, field_addr, 0);
         }
         WasmStorageType::Val(WasmValType::Ref(r)) => match r.heap_type.top() {
             WasmHeapTopType::Func => {
-                write_func_ref_at_addr(func_env, builder, r, flags, field_addr, new_val)?
+                // Convert the raw `funcref` into a `FuncRefTableId` for use in
+                // the GC heap and store the id in the field.
+                let func_ref_id = intern_func_ref(func_env, builder, r, new_val)?;
+                builder.ins().store(flags, func_ref_id, field_addr, 0);
             }
             WasmHeapTopType::Extern | WasmHeapTopType::Any | WasmHeapTopType::Exn => {
                 gc_compiler(func_env)?.translate_write_gc_reference(
-                    func_env, builder, r, field_addr, new_val, flags,
+                    func_env,
+                    builder,
+                    r,
+                    field_addr,
+                    new_val,
+                    flags,
+                    initialized,
                 )?;
             }
             WasmHeapTopType::Cont => {
-                write_cont_ref_at_addr(func_env, builder, r, flags, field_addr, new_val)
+                let id = intern_cont_ref(func_env, builder, r, new_val);
+                builder.ins().store(flags, id, field_addr, 0);
             }
         },
         WasmStorageType::Val(_) => {
@@ -592,15 +557,6 @@ pub fn write_field_at_addr(
         }
     }
     Ok(())
-}
-
-pub fn translate_struct_new(
-    func_env: &mut FuncEnvironment<'_>,
-    builder: &mut FunctionBuilder<'_>,
-    struct_type_index: TypeIndex,
-    fields: &[ir::Value],
-) -> WasmResult<ir::Value> {
-    gc_compiler(func_env)?.alloc_struct(func_env, builder, struct_type_index, &fields)
 }
 
 fn default_value(
@@ -754,6 +710,7 @@ pub fn translate_struct_set(
             field: u32::try_from(field_index).unwrap(),
         },
         new_val,
+        Initialized::Yes,
     )?;
 
     log::trace!("translate_struct_set: finished");
@@ -887,6 +844,16 @@ fn translate_throwing_builtin(
     builtin: ir::FuncRef,
     args: &[ir::Value],
 ) -> WasmResult<()> {
+    // With no handlers in this function, a plain `call` suffices, as for
+    // ordinary calls: `try_call`'s ABI clobbers every register, which would
+    // make the whole function save every callee-saved register.
+    if func_env.stacks.handlers.is_empty() {
+        let inst = builder.ins().call(builtin, args);
+        func_env.attach_builtin_call_debug_tags(builder.func, inst);
+        func_env.trap(builder, crate::TRAP_UNREACHABLE);
+        return Ok(());
+    }
+
     let sig = builder.func.dfg.ext_funcs[builtin].signature;
     let vmctx = func_env.vmctx_val(&mut builder.cursor());
 
@@ -945,7 +912,7 @@ pub fn translate_array_new(
         CheckedEntity::Array {
             array: result,
             ty,
-            initialized: false,
+            initialized: Initialized::No,
         },
         zero,
         elem,
@@ -982,7 +949,7 @@ pub fn translate_array_new_default(
         CheckedEntity::Array {
             array: result,
             ty: interned_ty,
-            initialized: false,
+            initialized: Initialized::No,
         },
         zero,
         elem,
@@ -1013,13 +980,14 @@ pub fn translate_array_new_fixed(
             .ins()
             .iconst(ir::types::I32, i64::try_from(i).unwrap());
         let addr = array_elem_addr(func_env, builder, ty, result, index)?;
-        gc_compiler(func_env)?.init_field(
+        write_field_at_addr(
             func_env,
             builder,
             array_ty.0.element_type,
             addr,
             GcAccess::ArrayElements { ty },
             *elem,
+            Initialized::No,
         )?;
     }
     Ok(result)
@@ -1238,6 +1206,7 @@ pub fn translate_array_set(
             ty: array_type_index,
         },
         value,
+        Initialized::Yes,
     )?;
 
     log::trace!("translate_array_set: finished");
@@ -1618,13 +1587,14 @@ fn initialize_struct_fields(
                 field,
             }
         };
-        gc_compiler(func_env)?.init_field(
+        write_field_at_addr(
             func_env,
             builder,
             ty.element_type,
             field_addr,
             access,
             *val,
+            Initialized::No,
         )?;
     }
 
@@ -1639,6 +1609,10 @@ impl FuncEnvironment<'_> {
     /// in the face of GC heap corruption that there's no possible UB within
     /// Cranelift and/or the runtime.
     fn gc_memflags(&mut self, func: &mut ir::Function, access: GcAccess) -> ir::MemFlagsData {
+        // We are emitting code to access the GC heap so we better have marked
+        // this function as requiring eager allocation of the GC heap.
+        assert!(self.needs_gc_heap);
+
         let region = self
             .alias_regions
             .gc_access_region(func, self.types, access);
@@ -1677,12 +1651,15 @@ impl FuncEnvironment<'_> {
         result
     }
 
-    /// Get or create the global for our GC heap's base pointer.
     /// Get the GC heap's base.
     pub(crate) fn get_gc_heap_base(
         &mut self,
         builder: &mut FunctionBuilder,
     ) -> WasmResult<ir::Value> {
+        // This function accesses the GC heap, so make sure it is allocated at
+        // this module's instantiation.
+        self.needs_gc_heap = true;
+
         let mut flags = ir::MemFlagsData::trusted();
         let memory_tunables =
             wasmtime_environ::MemoryTunables::new(self.tunables, MemoryKind::GcHeap);
@@ -1712,6 +1689,10 @@ impl FuncEnvironment<'_> {
         &mut self,
         builder: &mut FunctionBuilder,
     ) -> WasmResult<ir::Value> {
+        // This function accesses the GC heap, so make sure it is allocated at
+        // this module's instantiation.
+        self.needs_gc_heap = true;
+
         let store_context_ptr = self.get_vmstore_context_ptr(builder);
         Ok(self
             .alias_regions
@@ -1720,6 +1701,10 @@ impl FuncEnvironment<'_> {
 
     /// Get or create the `Heap` for our GC heap.
     fn get_gc_heap(&mut self, func: &mut ir::Function) -> Heap {
+        // This function accesses the GC heap, so make sure it is allocated at
+        // this module's instantiation.
+        self.needs_gc_heap = true;
+
         if let Some(heap) = self.gc_heap {
             return heap;
         }
@@ -1790,6 +1775,11 @@ impl FuncEnvironment<'_> {
 
         let gc_heap = self.get_gc_heap(&mut builder.func);
         let gc_heap = self.heaps[gc_heap].clone();
+
+        // We are emitting code to access the GC heap so we better have marked
+        // this function as requiring eager allocation of the GC heap.
+        assert!(self.needs_gc_heap);
+
         let result = match crate::bounds_checks::bounds_check_and_compute_addr(
             builder,
             self,
@@ -1985,7 +1975,7 @@ pub fn translate_array_new_entity(
         CheckedEntity::Array {
             array,
             ty: interned_type_index,
-            initialized: false,
+            initialized: Initialized::No,
         },
         entity,
         dst,
@@ -1995,4 +1985,75 @@ pub fn translate_array_new_entity(
 
     env.post_translate_bulk_op(builder, fuel)?;
     Ok(array)
+}
+
+impl<'a> FuncEnvironment<'a> {
+    /// Small helper function to, for a lexically scoped region of code, block
+    /// all attempts to GC.
+    ///
+    /// This only actually blocks GC if `enabled` is `true`, otherwise it is a
+    /// no-op. Further use of `FuncEnvironment` and the `FunctionBuilder`
+    /// provided can be done through the returned `BlockedGc` guard.
+    pub fn block_gc<'env, 'builder, 'b>(
+        &'env mut self,
+        builder: &'builder mut FunctionBuilder<'b>,
+        enabled: bool,
+    ) -> BlockedGc<'env, 'builder, 'a, 'b> {
+        if enabled {
+            self.gc_forbidden += 1;
+        }
+        BlockedGc {
+            env: self,
+            builder,
+            enabled,
+        }
+    }
+
+    /// Returns whether a GC is allowed at the current time, which may be
+    /// blocked by the `block_gc` above.
+    ///
+    /// If `true` is returned compilers are free to generate calls to a GC,
+    /// otherwise they should avoid it and the `translate_deferred_maybe_gc`
+    /// hook will be used later to translate the request.
+    ///
+    /// Note that this isn't used for all GC collector at this time, so its use
+    /// depends on the enabled collector in question.
+    fn allowed_to_gc(&mut self) -> bool {
+        if self.gc_forbidden == 0 {
+            true
+        } else {
+            self.gc_deferred = true;
+            false
+        }
+    }
+}
+
+/// Helper struct returned from [`FuncEnvironment::block_gc`].
+pub struct BlockedGc<'env, 'builder, 'a, 'b> {
+    pub env: &'env mut FuncEnvironment<'a>,
+    pub builder: &'builder mut FunctionBuilder<'b>,
+    enabled: bool,
+}
+
+impl Drop for BlockedGc<'_, '_, '_, '_> {
+    fn drop(&mut self) {
+        // If this is not enabled, nothing to do.
+        if !self.enabled {
+            return;
+        }
+
+        // Decrement the `gc_forbidden` counter, and only continue if it's hit
+        // zero.
+        self.env.gc_forbidden -= 1;
+        if self.env.gc_forbidden != 0 {
+            return;
+        }
+
+        // If a GC was actually deferred, then translate that here.
+        if mem::take(&mut self.env.gc_deferred) {
+            gc_compiler(self.env)
+                .unwrap()
+                .translate_deferred_maybe_gc(self.env, self.builder);
+        }
+    }
 }
