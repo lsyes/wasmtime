@@ -238,6 +238,39 @@
       (pred u8)
       (succ u8))
 
+    ;; An atomic load: full barrier, load, full barrier.
+    (AtomicLoad
+      (rd WritableReg)
+      (ty Type)
+      (p Reg))
+
+    ;; An atomic store: full barrier, store, full barrier.
+    (AtomicStore
+      (src Reg)
+      (ty Type)
+      (p Reg))
+
+    ;; An atomic read-modify-write, implemented with an `ll`/`sc` loop.
+    ;; `t0` holds the aligned word address and `t1` the intra-word shift.
+    (AtomicRmwLoop
+      (op AtomicRmwOp)
+      (dst WritableReg)
+      (t0 WritableReg)
+      (t1 WritableReg)
+      (ty Type)
+      (p Reg)
+      (x Reg))
+
+    ;; An atomic compare-and-swap, implemented with an `ll`/`sc` loop.
+    (AtomicCas
+      (dst WritableReg)
+      (t0 WritableReg)
+      (t1 WritableReg)
+      (ty Type)
+      (p Reg)
+      (expected Reg)
+      (new Reg))
+
     ;; A debug breakpoint.
     (Ebreak)
 
@@ -1318,3 +1351,7 @@
   (let ((dst WritableReg (temp_writable_reg $I64))
         (_ Unit (emit (MInst.LabelAddress dst label))))
     (writable_reg_to_reg dst)))
+
+;; Checks that `ty` is a type an atomic transaction can operate on.
+(decl valid_atomic_transaction (Type) Type)
+(extern extractor valid_atomic_transaction valid_atomic_transaction)

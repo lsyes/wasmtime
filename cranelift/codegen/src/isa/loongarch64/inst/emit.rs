@@ -1,7 +1,7 @@
 //! LoongArch64 ISA: binary code emission.
 
 use crate::binemit::CodeOffset;
-use crate::ir::{MemFlags, TrapCode};
+use crate::ir::{AtomicRmwOp, MemFlags, TrapCode};
 use crate::isa::loongarch64::inst::*;
 use crate::machinst::{MachBuffers, StackMapEmitter};
 use cranelift_control::ControlPlane;
@@ -842,6 +842,40 @@ impl Inst {
                 // Full barrier.
                 sink.put4(enc_dbar(0));
             }
+            Inst::AtomicLoad { rd, ty, p } => {
+                sink.put4(enc_dbar(0));
+                Inst::gen_load(*rd, AMode::RegOffset(*p, 0), *ty, MemFlagsData::new())
+                    .emit(sink, emit_info, state);
+                sink.put4(enc_dbar(0));
+            }
+            Inst::AtomicStore { src, ty, p } => {
+                sink.put4(enc_dbar(0));
+                Inst::gen_store(AMode::RegOffset(*p, 0), *src, *ty, MemFlagsData::new())
+                    .emit(sink, emit_info, state);
+                sink.put4(enc_dbar(0));
+            }
+            Inst::AtomicRmwLoop {
+                op,
+                dst,
+                t0,
+                t1,
+                ty,
+                p,
+                x,
+            } => {
+                emit_atomic_rmw_loop(sink, emit_info, state, *op, *dst, *t0, *t1, *ty, *p, *x);
+            }
+            Inst::AtomicCas {
+                dst,
+                t0,
+                t1,
+                ty,
+                p,
+                expected,
+                new,
+            } => {
+                emit_atomic_cas(sink, state, *dst, *t0, *t1, *ty, *p, *expected, *new);
+            }
             Inst::Ebreak => {
                 sink.put4(enc_break(0));
             }
@@ -1531,6 +1565,421 @@ fn emit_popcnt(sink: &mut MachBuffers<Inst>, rd: Reg, rs: Reg, ty: Type) {
         rd,
         56,
     ));
+}
+
+
+//=============================================================================
+// Atomics.
+//
+// Atomic operations are implemented on the LA64 v1.0 instruction set only:
+// `ll.w`/`sc.w`/`ll.d`/`sc.d` plus `dbar`.  We deliberately avoid `amcas`,
+// `sc.q`, and the byte/halfword `am*` instructions: those are LA64 v1.1
+// additions that some implementations (e.g. Loongson 3A5000) do not
+// implement, and executing them raises an illegal-instruction exception.
+
+/// Zero-extend the low `ty.bits()` bits of `rs` into `rd`.
+fn emit_atomic_zext(sink: &mut MachBuffers<Inst>, rd: Writable<Reg>, rs: Reg, ty: Type) {
+    match ty {
+        I8 => sink.put4(enc_rri12(
+            alu_rri12_base(AluOPRRI::Andi),
+            rd.to_reg(),
+            rs,
+            0xff,
+        )),
+        I16 => sink.put4(enc_bitfield(
+            bitfield_base(AluBitfieldOP::BstrpickW),
+            rd.to_reg(),
+            rs,
+            15,
+            0,
+        )),
+        I32 => sink.put4(enc_bitfield(
+            bitfield_base(AluBitfieldOP::BstrpickW),
+            rd.to_reg(),
+            rs,
+            31,
+            0,
+        )),
+        I64 => sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::Or),
+            rd.to_reg(),
+            rs,
+            zero_reg(),
+        )),
+        _ => panic!("unsupported atomic type {ty:?}"),
+    }
+}
+
+/// Sign-extend the low `ty.bits()` bits of `rs` into `rd`.
+fn emit_atomic_sext(sink: &mut MachBuffers<Inst>, rd: Writable<Reg>, rs: Reg, ty: Type) {
+    match ty {
+        I8 => sink.put4(enc_rr(unary_base(UnaryOP::ExtWB), rd.to_reg(), rs)),
+        I16 => sink.put4(enc_rr(unary_base(UnaryOP::ExtWH), rd.to_reg(), rs)),
+        I32 => sink.put4(enc_rr_imm(
+            alu_rrshift_base(AluOPRRShift::SlliW),
+            rd.to_reg(),
+            rs,
+            0,
+        )),
+        I64 => sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::Or),
+            rd.to_reg(),
+            rs,
+            zero_reg(),
+        )),
+        _ => panic!("unsupported atomic type {ty:?}"),
+    }
+}
+
+/// Compute the aligned word address and the intra-word shift for `p`.
+fn emit_atomic_word_addr(
+    sink: &mut MachBuffers<Inst>,
+    p: Reg,
+    ty: Type,
+    base: Writable<Reg>,
+    shift: Writable<Reg>,
+) {
+    if ty.bits() < 32 {
+        // base = p & !3.  `andi` only takes a zero-extended 12-bit immediate,
+        // so clear the low two bits with a shift pair instead.
+        sink.put4(enc_rr_imm(
+            alu_rrshift_base(AluOPRRShift::SrliD),
+            base.to_reg(),
+            p,
+            2,
+        ));
+        sink.put4(enc_rr_imm(
+            alu_rrshift_base(AluOPRRShift::SlliD),
+            base.to_reg(),
+            base.to_reg(),
+            2,
+        ));
+        // shift = (p & 3) << 3
+        sink.put4(enc_rri12(
+            alu_rri12_base(AluOPRRI::Andi),
+            shift.to_reg(),
+            p,
+            3,
+        ));
+        sink.put4(enc_rr_imm(
+            alu_rrshift_base(AluOPRRShift::SlliW),
+            shift.to_reg(),
+            shift.to_reg(),
+            3,
+        ));
+    } else {
+        sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::Or),
+            base.to_reg(),
+            p,
+            zero_reg(),
+        ));
+    }
+}
+
+/// Merge the sub-word value in `value` into the word in `old`, leaving the
+/// resulting full word in `value`.  Only used for I8/I16 (32-bit words).
+fn emit_atomic_merge(
+    sink: &mut MachBuffers<Inst>,
+    ty: Type,
+    old: Reg,
+    value: Writable<Reg>,
+    shift: Reg,
+) {
+    debug_assert!(ty.bits() < 32);
+    let mask = writable_spilltmp_reg2();
+    let width_mask = match ty {
+        I8 => 0xff,
+        I16 => 0xffff,
+        _ => unreachable!(),
+    };
+    // value = (value << shift) within the word
+    sink.put4(enc_rrr(
+        alu_rrr_base(AluOPRRR::SllW),
+        value.to_reg(),
+        value.to_reg(),
+        shift,
+    ));
+    // mask = width_mask << shift
+    emit_load_imm(sink, mask, width_mask);
+    sink.put4(enc_rrr(
+        alu_rrr_base(AluOPRRR::SllW),
+        mask.to_reg(),
+        mask.to_reg(),
+        shift,
+    ));
+    // value = old ^ ((old ^ value) & mask)
+    sink.put4(enc_rrr(
+        alu_rrr_base(AluOPRRR::Xor),
+        value.to_reg(),
+        old,
+        value.to_reg(),
+    ));
+    sink.put4(enc_rrr(
+        alu_rrr_base(AluOPRRR::And),
+        value.to_reg(),
+        value.to_reg(),
+        mask.to_reg(),
+    ));
+    sink.put4(enc_rrr(
+        alu_rrr_base(AluOPRRR::Xor),
+        value.to_reg(),
+        old,
+        value.to_reg(),
+    ));
+}
+
+/// Compute `out = old OP arg` for an atomic RMW operation.  `arg` is already in
+/// the representation expected by the operation (zero/sign extended to the
+/// width for sub-word operations).
+fn emit_atomic_binop(
+    sink: &mut MachBuffers<Inst>,
+    emit_info: &EmitInfo,
+    state: &mut EmitState,
+    op: AtomicRmwOp,
+    out: Writable<Reg>,
+    old: Reg,
+    arg: Reg,
+    ty: Type,
+) {
+    let w = ty.bits() <= 32;
+    let alu = |base: AluOPRRR| {
+        if w {
+            match base {
+                AluOPRRR::AddD => AluOPRRR::AddW,
+                AluOPRRR::SubD => AluOPRRR::SubW,
+                other => other,
+            }
+        } else {
+            base
+        }
+    };
+    let rrr = |sink: &mut MachBuffers<Inst>, op: AluOPRRR, rd: Writable<Reg>, rj: Reg, rk: Reg| {
+        sink.put4(enc_rrr(alu_rrr_base(op), rd.to_reg(), rj, rk));
+    };
+    match op {
+        AtomicRmwOp::Add => rrr(sink, alu(AluOPRRR::AddD), out, old, arg),
+        AtomicRmwOp::Sub => rrr(sink, alu(AluOPRRR::SubD), out, old, arg),
+        AtomicRmwOp::And => rrr(sink, AluOPRRR::And, out, old, arg),
+        AtomicRmwOp::Or => rrr(sink, AluOPRRR::Or, out, old, arg),
+        AtomicRmwOp::Xor => rrr(sink, AluOPRRR::Xor, out, old, arg),
+        AtomicRmwOp::Xchg => rrr(sink, AluOPRRR::Or, out, arg, zero_reg()),
+        AtomicRmwOp::Nand => {
+            rrr(sink, AluOPRRR::And, out, old, arg);
+            rrr(sink, AluOPRRR::Nor, out, out.to_reg(), zero_reg());
+        }
+        AtomicRmwOp::Umax | AtomicRmwOp::Umin | AtomicRmwOp::Smax | AtomicRmwOp::Smin => {
+            let use_old = sink.get_label();
+            let done = sink.get_label();
+            let cc = match op {
+                AtomicRmwOp::Umax => IntCC::UnsignedGreaterThanOrEqual,
+                AtomicRmwOp::Umin => IntCC::UnsignedLessThanOrEqual,
+                AtomicRmwOp::Smax => IntCC::SignedGreaterThanOrEqual,
+                AtomicRmwOp::Smin => IntCC::SignedLessThanOrEqual,
+                _ => unreachable!(),
+            };
+            Inst::CondBr {
+                taken: CondBrTarget::Label(use_old),
+                not_taken: CondBrTarget::Fallthrough,
+                kind: IntegerCompare {
+                    kind: cc,
+                    rs1: old,
+                    rs2: arg,
+                },
+            }
+            .emit(sink, emit_info, state);
+            rrr(sink, AluOPRRR::Or, out, arg, zero_reg());
+            let off = sink.cur_offset();
+            sink.use_label_at_offset(off, done, LabelUse::Branch26);
+            sink.put4(enc_b(OP_B, 0));
+            sink.bind_label(use_old, &mut state.ctrl_plane);
+            rrr(sink, AluOPRRR::Or, out, old, zero_reg());
+            sink.bind_label(done, &mut state.ctrl_plane);
+        }
+    }
+}
+
+fn emit_atomic_rmw_loop(
+    sink: &mut MachBuffers<Inst>,
+    emit_info: &EmitInfo,
+    state: &mut EmitState,
+    op: AtomicRmwOp,
+    dst: Writable<Reg>,
+    t0: Writable<Reg>,
+    t1: Writable<Reg>,
+    ty: Type,
+    p: Reg,
+    x: Reg,
+) {
+    let subword = ty.bits() < 32;
+    let (ll, sc) = if ty.bits() <= 32 {
+        (OP_LL_W, OP_SC_W)
+    } else {
+        (OP_LL_D, OP_SC_D)
+    };
+    let st = writable_spilltmp_reg();
+    let st2 = writable_spilltmp_reg2();
+
+    emit_atomic_word_addr(sink, p, ty, t0, t1);
+
+    // SeqCst requires ordering on both sides of the operation.  A full `dbar 0`
+    // is stronger than necessary but always correct, and this backend targets
+    // LA64 v1.0 where finer-grained hints are not guaranteed.
+    sink.put4(enc_dbar(0));
+
+    let retry = sink.get_label();
+    sink.bind_label(retry, &mut state.ctrl_plane);
+    sink.put4(enc_ll_sc(ll, dst.to_reg(), t0.to_reg(), 0));
+
+    if subword {
+        let signed = matches!(op, AtomicRmwOp::Smin | AtomicRmwOp::Smax);
+        // st2 = old field
+        sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::SrlW),
+            st2.to_reg(),
+            dst.to_reg(),
+            t1.to_reg(),
+        ));
+        if signed {
+            emit_atomic_sext(sink, st2, st2.to_reg(), ty);
+        } else {
+            emit_atomic_zext(sink, st2, st2.to_reg(), ty);
+        }
+        // st = x in the same representation
+        emit_atomic_zext(sink, st, x, ty);
+        if signed {
+            emit_atomic_sext(sink, st, st.to_reg(), ty);
+        }
+        emit_atomic_binop(
+            sink,
+            emit_info,
+            state,
+            op,
+            st,
+            st2.to_reg(),
+            st.to_reg(),
+            ty,
+        );
+        emit_atomic_merge(sink, ty, dst.to_reg(), st, t1.to_reg());
+    } else {
+        emit_atomic_binop(sink, emit_info, state, op, st, dst.to_reg(), x, ty);
+    }
+
+    sink.put4(enc_ll_sc(sc, st.to_reg(), t0.to_reg(), 0));
+    let off = sink.cur_offset();
+    sink.use_label_at_offset(off, retry, LabelUse::Branch21);
+    sink.put4(enc_cond21_zero(OP_BEQZ, st.to_reg(), 0));
+
+    sink.put4(enc_dbar(0));
+
+    if subword {
+        sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::SrlW),
+            dst.to_reg(),
+            dst.to_reg(),
+            t1.to_reg(),
+        ));
+        emit_atomic_zext(sink, dst, dst.to_reg(), ty);
+    }
+}
+
+fn emit_atomic_cas(
+    sink: &mut MachBuffers<Inst>,
+    state: &mut EmitState,
+    dst: Writable<Reg>,
+    t0: Writable<Reg>,
+    t1: Writable<Reg>,
+    ty: Type,
+    p: Reg,
+    expected: Reg,
+    new: Reg,
+) {
+    let subword = ty.bits() < 32;
+    let (ll, sc) = if ty.bits() <= 32 {
+        (OP_LL_W, OP_SC_W)
+    } else {
+        (OP_LL_D, OP_SC_D)
+    };
+    let st = writable_spilltmp_reg();
+    let st2 = writable_spilltmp_reg2();
+
+    emit_atomic_word_addr(sink, p, ty, t0, t1);
+    sink.put4(enc_dbar(0));
+
+    let retry = sink.get_label();
+    let done = sink.get_label();
+    sink.bind_label(retry, &mut state.ctrl_plane);
+    sink.put4(enc_ll_sc(ll, dst.to_reg(), t0.to_reg(), 0));
+
+    if subword {
+        // st = old field, st2 = expected masked to the field width
+        sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::SrlW),
+            st.to_reg(),
+            dst.to_reg(),
+            t1.to_reg(),
+        ));
+        emit_atomic_zext(sink, st, st.to_reg(), ty);
+        emit_atomic_zext(sink, st2, expected, ty);
+        let off = sink.cur_offset();
+        sink.use_label_at_offset(off, done, LabelUse::Branch16);
+        sink.put4(enc_cond16(OP_BNE, st.to_reg(), st2.to_reg(), 0));
+
+        emit_atomic_zext(sink, st, new, ty);
+        emit_atomic_merge(sink, ty, dst.to_reg(), st, t1.to_reg());
+    } else if ty == I32 {
+        // Compare the low 32 bits only; the upper bits of the input are
+        // unspecified.
+        sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::Xor),
+            st.to_reg(),
+            dst.to_reg(),
+            expected,
+        ));
+        sink.put4(enc_rr_imm(
+            alu_rrshift_base(AluOPRRShift::SlliW),
+            st.to_reg(),
+            st.to_reg(),
+            0,
+        ));
+        let off = sink.cur_offset();
+        sink.use_label_at_offset(off, done, LabelUse::Branch21);
+        sink.put4(enc_cond21_zero(OP_BNEZ, st.to_reg(), 0));
+        sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::Or),
+            st.to_reg(),
+            new,
+            zero_reg(),
+        ));
+    } else {
+        let off = sink.cur_offset();
+        sink.use_label_at_offset(off, done, LabelUse::Branch16);
+        sink.put4(enc_cond16(OP_BNE, dst.to_reg(), expected, 0));
+        sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::Or),
+            st.to_reg(),
+            new,
+            zero_reg(),
+        ));
+    }
+
+    sink.put4(enc_ll_sc(sc, st.to_reg(), t0.to_reg(), 0));
+    let off = sink.cur_offset();
+    sink.use_label_at_offset(off, retry, LabelUse::Branch21);
+    sink.put4(enc_cond21_zero(OP_BEQZ, st.to_reg(), 0));
+
+    sink.bind_label(done, &mut state.ctrl_plane);
+    sink.put4(enc_dbar(0));
+
+    if subword {
+        sink.put4(enc_rrr(
+            alu_rrr_base(AluOPRRR::SrlW),
+            dst.to_reg(),
+            dst.to_reg(),
+            t1.to_reg(),
+        ));
+        emit_atomic_zext(sink, dst, dst.to_reg(), ty);
+    }
 }
 
 fn emit_return_call_common_sequence<T>(

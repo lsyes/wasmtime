@@ -1,5 +1,6 @@
 test interpret
 test run
+target loongarch64
 target s390x
 target riscv64 has_a
 target riscv64 has_c has_zcb

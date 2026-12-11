@@ -52,6 +52,14 @@ impl<'a, 'b> LoongArch64IsleContext<'a, 'b, MInst, LoongArch64Backend> {
 impl generated_code::Context for LoongArch64IsleContext<'_, '_, MInst, LoongArch64Backend> {
     isle_lower_prelude_methods!();
 
+    fn valid_atomic_transaction(&mut self, ty: Type) -> Option<Type> {
+        if ty.is_int() && ty.bits() <= 64 {
+            Some(ty)
+        } else {
+            None
+        }
+    }
+
     fn gen_call_info(
         &mut self,
         sig: Sig,

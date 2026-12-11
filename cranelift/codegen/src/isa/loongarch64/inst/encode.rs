@@ -106,6 +106,19 @@ pub(crate) fn enc_jirl(rd: Reg, rj: Reg, byte_off: i32) -> u32 {
     0x4c00_0000 | reg_enc(rd) | (reg_enc(rj) << 5) | (val << 10)
 }
 
+/// `ll.w`/`ll.d`/`sc.w`/`sc.d` format: `rd, rj, si14`.
+#[inline]
+pub(crate) fn enc_ll_sc(base: u32, rd: Reg, rj: Reg, byte_off: i32) -> u32 {
+    debug_assert!(byte_off % 4 == 0 && (-(1 << 15)..(1 << 15)).contains(&byte_off));
+    let imm = ((byte_off >> 2) as u32) & 0x3fff;
+    base | reg_enc(rd) | (reg_enc(rj) << 5) | (imm << 10)
+}
+
+pub(crate) const OP_LL_W: u32 = 0x2000_0000;
+pub(crate) const OP_SC_W: u32 = 0x2100_0000;
+pub(crate) const OP_LL_D: u32 = 0x2200_0000;
+pub(crate) const OP_SC_D: u32 = 0x2300_0000;
+
 /// `break` instruction.
 #[inline]
 pub(crate) fn enc_break(code: u32) -> u32 {

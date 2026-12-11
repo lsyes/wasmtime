@@ -1,5 +1,6 @@
 test interpret
 test run
+target loongarch64
 target s390x
 target aarch64
 target aarch64 has_lse

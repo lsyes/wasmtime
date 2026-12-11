@@ -1,0 +1,73 @@
+test compile
+set unwind_info=false
+target loongarch64
+
+function %load_i64(i64) -> i64 {
+block0(v0: i64):
+  v1 = atomic_load.i64 v0
+  return v1
+}
+; check: atomic_load.i64
+
+function %load_i8(i64) -> i8 {
+block0(v0: i64):
+  v1 = atomic_load.i8 v0
+  return v1
+}
+; check: atomic_load.i8
+
+function %store_i64(i64, i64) {
+block0(v0: i64, v1: i64):
+  atomic_store.i64 v1, v0
+  return
+}
+; check: atomic_store.i64
+
+function %rmw_add_i32(i64, i32) -> i32 {
+block0(v0: i64, v1: i32):
+  v2 = atomic_rmw.i32 add v0, v1
+  return v2
+}
+; check: atomic_rmw.i32 Add
+
+function %rmw_add_i8(i64, i8) -> i8 {
+block0(v0: i64, v1: i8):
+  v2 = atomic_rmw.i8 add v0, v1
+  return v2
+}
+; check: atomic_rmw.i8 Add
+
+function %rmw_smax_i16(i64, i16) -> i16 {
+block0(v0: i64, v1: i16):
+  v2 = atomic_rmw.i16 smax v0, v1
+  return v2
+}
+; check: atomic_rmw.i16 Smax
+
+function %rmw_nand_i32(i64, i32) -> i32 {
+block0(v0: i64, v1: i32):
+  v2 = atomic_rmw.i32 nand v0, v1
+  return v2
+}
+; check: atomic_rmw.i32 Nand
+
+function %cas_i64(i64, i64, i64) -> i64 {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = atomic_cas.i64 v0, v1, v2
+  return v3
+}
+; check: atomic_cas.i64
+
+function %cas_i8(i64, i8, i8) -> i8 {
+block0(v0: i64, v1: i8, v2: i8):
+  v3 = atomic_cas.i8 v0, v1, v2
+  return v3
+}
+; check: atomic_cas.i8
+
+function %fence() {
+block0:
+  fence
+  return
+}
+; check: dbar 0,0

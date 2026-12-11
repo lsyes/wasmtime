@@ -1068,6 +1068,39 @@ fn loongarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor
             collector.reg_def(rd);
         }
         Inst::Fence { .. } => {}
+        Inst::AtomicLoad { rd, p, .. } => {
+            collector.reg_use(p);
+            collector.reg_def(rd);
+        }
+        Inst::AtomicStore { src, p, .. } => {
+            collector.reg_use(src);
+            collector.reg_use(p);
+        }
+        Inst::AtomicRmwLoop {
+            dst, t0, t1, p, x, ..
+        } => {
+            collector.reg_use(p);
+            collector.reg_use(x);
+            collector.reg_early_def(t0);
+            collector.reg_early_def(t1);
+            collector.reg_early_def(dst);
+        }
+        Inst::AtomicCas {
+            dst,
+            t0,
+            t1,
+            p,
+            expected,
+            new,
+            ..
+        } => {
+            collector.reg_use(p);
+            collector.reg_use(expected);
+            collector.reg_use(new);
+            collector.reg_early_def(t0);
+            collector.reg_early_def(t1);
+            collector.reg_early_def(dst);
+        }
         Inst::Ebreak => {}
         Inst::Udf { .. } => {}
         Inst::StackLimitJump { .. } => {
@@ -1812,6 +1845,38 @@ impl Inst {
             Inst::Mov { rd, rm, ty } => write!(out, "mov.{ty} {},{}", wr(*rd), r(*rm)).unwrap(),
             Inst::MovFromPReg { rd, rm } => write!(out, "mov {},{}", wr(*rd), rm).unwrap(),
             Inst::Fence { pred, succ } => write!(out, "dbar {pred},{succ}").unwrap(),
+            Inst::AtomicLoad { rd, ty, p } => {
+                write!(out, "atomic_load.{ty} {},({})", wr(*rd), r(*p)).unwrap()
+            }
+            Inst::AtomicStore { src, ty, p } => {
+                write!(out, "atomic_store.{ty} {},({})", r(*src), r(*p)).unwrap()
+            }
+            Inst::AtomicRmwLoop {
+                op, dst, ty, p, x, ..
+            } => write!(
+                out,
+                "atomic_rmw.{ty} {op:?} {},({}),{}",
+                wr(*dst),
+                r(*p),
+                r(*x)
+            )
+            .unwrap(),
+            Inst::AtomicCas {
+                dst,
+                ty,
+                p,
+                expected,
+                new,
+                ..
+            } => write!(
+                out,
+                "atomic_cas.{ty} {},({}),{},{}",
+                wr(*dst),
+                r(*p),
+                r(*expected),
+                r(*new)
+            )
+            .unwrap(),
             Inst::Ebreak => write!(out, "break").unwrap(),
             Inst::Udf { trap_code } => write!(out, "udf {trap_code:?}").unwrap(),
             Inst::StackLimitJump { limit, handler } => {

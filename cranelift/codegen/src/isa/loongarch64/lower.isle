@@ -1696,3 +1696,43 @@
 ;; vector types are the identity.
 (rule 10 (lower (bitcast ty @ (ty_vec128 _) _ x @ (value_type (ty_vec128 _))))
   (value_reg (put_in_reg x)))
+
+;;;; Rules for fences and atomic memory operations ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(rule (lower (fence))
+  (side_effect (SideEffectNoResult.Inst (MInst.Fence 0 0))))
+
+(decl gen_atomic_rmw_loop (AtomicRmwOp Type Reg Reg) Reg)
+(rule (gen_atomic_rmw_loop op ty p x)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (t0 WritableReg (temp_writable_reg ty))
+        (t1 WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.AtomicRmwLoop op dst t0 t1 ty p x))))
+    dst))
+
+(decl gen_atomic_cas (Type Reg Reg Reg) Reg)
+(rule (gen_atomic_cas ty p e x)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (t0 WritableReg (temp_writable_reg ty))
+        (t1 WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.AtomicCas dst t0 t1 ty p e x))))
+    dst))
+
+(decl gen_atomic_load (Type Reg) Reg)
+(rule (gen_atomic_load ty p)
+  (let ((dst WritableReg (temp_writable_reg ty))
+        (_ Unit (emit (MInst.AtomicLoad dst ty p))))
+    dst))
+
+(rule (lower (atomic_load (valid_atomic_transaction ty) (little_or_native_endian flags) p))
+  (gen_atomic_load ty p))
+
+(rule (lower (atomic_store (little_or_native_endian flags) x @ (value_type (valid_atomic_transaction ty)) p))
+  (side_effect (SideEffectNoResult.Inst (MInst.AtomicStore x ty p))))
+
+(rule (lower (atomic_rmw (valid_atomic_transaction ty) (little_or_native_endian flags) op p x))
+  (gen_atomic_rmw_loop op ty p x))
+
+(rule (lower (atomic_cas (valid_atomic_transaction ty) (little_or_native_endian flags) p e x))
+  (gen_atomic_cas ty p e x))
+
