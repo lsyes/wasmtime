@@ -14,12 +14,15 @@ mod component;
 mod growth;
 mod init;
 mod objects;
+mod output;
 mod replay;
 
 pub(crate) use codec::Failure;
 use codec::{Codec, Kind, Reader, Tag, Writer};
 pub(crate) use growth::PendingGrowth;
 use objects::{FuncId, MemoryId, Objects, RecordedCall};
+use output::OutputReceiver;
+pub use output::{OutputSink, record_output};
 pub use replay::{ReplayStop, Replayer};
 
 /// The call ID with which `rr_enter` reports a call that is not recorded.
@@ -29,39 +32,47 @@ const NOT_RECORDED: u32 = u32::MAX;
 /// identify the modules they instantiate.
 pub type Checksum = [u8; 32];
 
-/// Returns the core modules that `engine` compiles from `wasm`, with their
-/// checksums. `wasm` is a core module or a component, in the binary or (with
-/// the `wat` feature) text format.
-///
-/// A core module is returned as is. A component's modules are those nested in
-/// it, at any depth. The adapter modules that Wasmtime generates for it are
-/// not included, as traces embed them.
+/// Returns the core modules that `code` compiles, with their checksums: a core
+/// module as is, or a component's modules, those nested in it at any depth.
+/// The adapter modules that Wasmtime generates for a component are not
+/// included, as traces embed them.
 ///
 /// A trace refers to the modules it instantiates by these checksums, so this
 /// can be used to find or package the bytecode that replaying it requires.
-pub fn core_modules(engine: &crate::Engine, wasm: &[u8]) -> Result<Vec<(Checksum, Vec<u8>)>> {
-    let checksum = |wasm: &[u8]| *wasmtime_environ::WasmChecksum::from_binary(wasm, true);
+#[cfg(any(feature = "cranelift", feature = "winch"))]
+pub fn core_modules(code: &crate::CodeBuilder<'_>) -> Result<Vec<(Checksum, Vec<u8>)>> {
+    Ok(with_checksums(code.core_modules()?))
+}
+
+/// Returns the core modules that `engine` compiles from `wasm`, a core module
+/// or a component in the binary or (with the `wat` feature) text format; see
+/// [`core_modules`].
+fn core_modules_of(engine: &crate::Engine, wasm: &[u8]) -> Result<Vec<(Checksum, Vec<u8>)>> {
     // Find the modules as compilation does, which handles the text format and
     // generates a component's adapter modules.
     #[cfg(any(feature = "cranelift", feature = "winch"))]
-    let modules = {
-        let mut builder = crate::CodeBuilder::new(engine);
-        builder.wasm_binary_or_text(wasm, None)?;
-        builder.core_modules()?
-    };
+    {
+        let mut code = crate::CodeBuilder::new(engine);
+        code.wasm_binary_or_text(wasm, None)?;
+        core_modules(&code)
+    }
     #[cfg(not(any(feature = "cranelift", feature = "winch")))]
-    let modules = {
+    {
         let _ = engine;
         ensure!(
             wasmparser::Parser::is_core_wasm(wasm),
             "finding the core modules of anything but a binary core module requires a compiler"
         );
-        vec![wasm.to_vec()]
-    };
-    Ok(modules
+        Ok(with_checksums(vec![wasm.to_vec()]))
+    }
+}
+
+fn with_checksums(modules: Vec<Vec<u8>>) -> Vec<(Checksum, Vec<u8>)> {
+    let checksum = |wasm: &[u8]| *wasmtime_environ::WasmChecksum::from_binary(wasm, true);
+    modules
         .into_iter()
         .map(|wasm| (checksum(&wasm), wasm))
-        .collect())
+        .collect()
 }
 
 /// Formats a checksum as hexadecimal, as in file names and messages.
@@ -165,6 +176,8 @@ struct Recording {
     next_call: u32,
     /// Memory ranges that the host may have written since the last flush.
     dirty_ranges: TryVec<DirtyRange>,
+    /// Where the store's [`OutputSink`]s buffer output, once one is created.
+    output: Option<OutputReceiver>,
 }
 
 /// The state of a store that is replaying that the rest of the runtime needs;
@@ -441,12 +454,19 @@ impl StoreOpaque {
         Ok(())
     }
 
-    /// Records the contents of the memory ranges that the host may have
-    /// written since the last flush (including through forgotten guards).
+    /// Records what the host has done since the last flush that the trace
+    /// cannot capture as it happens: the output recorded through
+    /// [`OutputSink`]s, and then the contents of the memory ranges that the
+    /// host may have written (including through forgotten guards).
     ///
     /// This runs while the store is exclusively borrowed and before the guest
     /// can observe memory again: at every call or return between the host and
-    /// Wasm, and when the recording finishes.
+    /// Wasm, and when the recording finishes. Output that a sink records while
+    /// Wasm runs, for example from a host task writing asynchronously, thus
+    /// appears in the trace at the next such boundary, not where in the guest's
+    /// execution it was written. Guest writes to standard output and error
+    /// are synchronous in practice (the guest waits for each to complete), so
+    /// the boundary is the return of the host call that performed it.
     pub(crate) fn rr_flush(&mut self) -> Result<()> {
         self.rr_check()?;
         if !self.rr.recording() {
@@ -475,6 +495,9 @@ impl StoreOpaque {
             overlaps
         });
         let result = (|| {
+            if let Some(receiver) = &self.rr.session.as_mut().unwrap().mode.recording().output {
+                receiver.drain(&mut bytes)?;
+            }
             for DirtyRange {
                 memory: id,
                 bytes: range,

@@ -537,6 +537,7 @@ default = [
   "winch",
   "pulley",
   "debug",
+  "rr",
 
   # Enable some nice features of clap by default, but they come at a binary size
   # cost, so allow disabling this through disabling of our own `default`
@@ -563,7 +564,16 @@ component-model-async = [
   "wasmtime-wasi-tls?/p3",
   "dep:futures",
 ]
-rr = ["wasmtime/rr", "component-model", "wasmtime-cli-flags?/rr", "run"]
+# Record/replay: `wasmtime run -R path=...`, `wasmtime serve -R path=...`,
+# and `wasmtime replay`.
+rr = [
+  "wasmtime/rr",
+  # Replay compiles the recorded modules.
+  "cranelift",
+  "component-model",
+  "wasmtime-cli-flags?/rr",
+  "run",
+]
 
 # Enabled in release builds. We cannot enable the built-in gdbstub component in
 # the default build because the published-to-crates.io crates cannot build the
